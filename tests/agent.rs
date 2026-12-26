@@ -281,6 +281,7 @@ async fn run(command: &mut Command) -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn process_is_alive(pid: u32) -> bool {
     // A killed child that the agent has not reaped yet is a zombie, state `Z`.
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
@@ -291,6 +292,19 @@ fn process_is_alive(pid: u32) -> bool {
             .trim_start()
             .starts_with('Z')
     })
+}
+
+/// Without `/proc`: `ps` prints the state of the process, nothing if it is
+/// gone, and a state that starts with `Z` for a zombie.
+#[cfg(not(target_os = "linux"))]
+fn process_is_alive(pid: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("running ps");
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
