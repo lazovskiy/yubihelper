@@ -101,8 +101,9 @@ What it does not see to:
 
 Every push to `main` is built by GitHub Actions; a tag `v*` publishes the
 binary on the [releases page](https://github.com/lazovskiy/yubihelper/releases)
-as `yubihelper-x86_64-linux` with its sha256. It is the Docker build described
-below: glibc 2.17 or newer, `libpcsclite` inside. Between releases the same
+as `yubihelper-x86_64-linux` and `yubihelper-universal-macos` with their
+sha256. The Linux one is the Docker build described below: glibc 2.17 or
+newer, `libpcsclite` inside. Between releases the same
 file is the artifact of the latest run of the `CI` workflow.
 
 ```sh
@@ -151,11 +152,13 @@ leaves `out/yubihelper`, built to run on as many machines as possible:
 The versions of Rust, zig, `cargo-zigbuild` and meson are build arguments;
 the pcsc-lite sources are pinned by commit.
 
-The same tools compile the program for macOS (`--target
-aarch64-apple-darwin`) but cannot link it without the macOS SDK: the
-frameworks (AppKit, PCSC, OpenGL and others) come only with Xcode. With an SDK
-at hand, `SDKROOT` pointing at it is what `cargo zigbuild` needs. That build
-has not been made.
+### macOS
+
+On a Mac the plain `cargo build --release` is all there is to it: PC/SC is a
+system framework, nothing has to be linked in. GitHub Actions builds it that
+way for both architectures and joins them into `yubihelper-universal-macos`
+(macOS 11 or newer). The Docker build above cannot do it: zig compiles the
+program for macOS but cannot link it without the macOS SDK.
 
 ## Run
 
@@ -355,8 +358,11 @@ are harmless and stay in `probe` for checking another key or firmware.
   title bar is drawn by the dialog and has only a close button.
 - Emoji are in colour when the system has the Noto Color Emoji font, otherwise
   in one colour from the font that comes with the program.
-- Linux is what it is tested on. The macOS defaults (socket under
-  `~/.yubihelper`) are in `src/platform.rs` and have never been run.
+- Linux is what it is used on. On macOS the program is built and the test
+  suite passes in GitHub Actions, except `tests/cli.rs` and
+  `tests/process.rs`, which are for Linux only. Nobody has run it there with
+  a YubiKey or seen its dialogs on a screen. The socket is `~/.yubihelper/agent.sock`,
+  and the process is not protected from being traced by the same user.
 
 ## Tests
 
