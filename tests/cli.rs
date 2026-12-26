@@ -589,3 +589,47 @@ fn pin_can_be_kept_forever_on_request() {
     let output = place.agent(&["-t", "forever", "true"]).output().unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
 }
+
+/// `desktop-entry` gives a desktop what it needs to show the icon of the
+/// dialogs: an entry named after their application id that points to the
+/// picture, both under the data directory of the user; `--remove` takes
+/// them away again.
+#[test]
+fn desktop_entry_installs_and_removes_the_icon() {
+    let data = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(BIN)
+            .args(args)
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    };
+    let entry = data.path().join("applications/yubihelper.desktop");
+    let icon = data
+        .path()
+        .join("icons/hicolor/scalable/apps/yubihelper.svg");
+
+    run(&["desktop-entry"]);
+    let entry_text = std::fs::read_to_string(&entry).unwrap();
+    assert!(entry_text.starts_with("[Desktop Entry]\n"), "{entry_text}");
+    for line in [
+        "Type=Application".to_string(),
+        "StartupWMClass=yubihelper".to_string(),
+        "NoDisplay=true".to_string(),
+        format!("Icon={}", icon.display()),
+        format!("Exec=\"{BIN}\" --version"),
+    ] {
+        assert!(
+            entry_text.lines().any(|l| l == line),
+            "no «{line}» in\n{entry_text}"
+        );
+    }
+    let picture = std::fs::read_to_string(&icon).unwrap();
+    assert!(picture.starts_with("<svg "), "{picture}");
+
+    run(&["desktop-entry", "--remove"]);
+    assert!(!entry.exists() && !icon.exists());
+    // Nothing to remove is not an error.
+    run(&["desktop-entry", "--remove"]);
+}

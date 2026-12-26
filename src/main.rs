@@ -55,6 +55,14 @@ enum Command {
     /// Show one of the program's own dialogs; the agent runs this.
     #[command(hide = true)]
     Dialog { kind: DialogKind },
+    /// Install the icon of the dialogs for desktops that look it up by
+    /// the application, as GNOME on Wayland does: a desktop entry and an
+    /// SVG file in the data directory of the user.
+    DesktopEntry {
+        /// Remove the two files instead.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Hardware experiments.
     Probe {
         #[command(subcommand)]
@@ -140,8 +148,64 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Command::DesktopEntry { remove } => desktop_entry(remove),
         Command::Probe { command } => probe::run(command, config.serial),
     }
+}
+
+/// `$XDG_DATA_HOME`, where a user's desktop entries and icons live.
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| platform::home_dir().join(".local/share"))
+}
+
+/// Writes, or removes, what a desktop needs to show the icon for the
+/// dialogs: an entry named after their application id and the picture.
+fn desktop_entry(remove: bool) -> anyhow::Result<()> {
+    let data = data_home();
+    let icon = data
+        .join("icons/hicolor/scalable/apps")
+        .join(format!("{}.svg", ui::APP_ID));
+    let entry = data
+        .join("applications")
+        .join(format!("{}.desktop", ui::APP_ID));
+    if remove {
+        for path in [&entry, &icon] {
+            match std::fs::remove_file(path) {
+                Ok(()) => println!("removed {}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+            }
+        }
+        return Ok(());
+    }
+    let program = std::env::current_exe().context("finding the path of this program")?;
+    // The entry is there for its icon: it is not shown among the
+    // applications, and starting it would only print the version.
+    let text = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=yubihelper\n\
+         Comment=SSH agent for YubiKey with a touch prompt\n\
+         Exec=\"{}\" --version\n\
+         Icon={}\n\
+         StartupWMClass={}\n\
+         NoDisplay=true\n",
+        program.display(),
+        icon.display(),
+        ui::APP_ID,
+    );
+    for (path, content) in [(&icon, yubihelper::icon::svg()), (&entry, text)] {
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)
+                .with_context(|| format!("creating {}", directory.display()))?;
+        }
+        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+        println!("wrote {}", path.display());
+    }
+    Ok(())
 }
 
 fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {

@@ -60,6 +60,23 @@ another tool. A remembered PIN that is no longer right costs one PIN retry.
 A PIN typed for a signature that is still waiting for the touch at that
 moment is not remembered either.
 
+## Icon
+
+The dialogs carry the program's icon, a key with its touch pad lit. On X11
+and macOS the window brings it along. A Wayland desktop, GNOME for one,
+looks the icon up by the application and needs a desktop entry for that:
+
+```sh
+yubihelper desktop-entry            # writes the entry and the icon
+yubihelper desktop-entry --remove   # takes them away
+```
+
+The two files go under `~/.local/share` (`$XDG_DATA_HOME`):
+`applications/yubihelper.desktop` and
+`icons/hicolor/scalable/apps/yubihelper.svg`. The entry is hidden from the
+list of applications; it names the path of the binary, so run the command
+again after moving it.
+
 ## Marks: which `ssh` is the dialog for
 
 A dialog appears a moment after `ssh` is started, and so would the dialog of
