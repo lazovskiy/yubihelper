@@ -7,6 +7,14 @@ After=graphical-session.target
 [Service]
 ExecStart=%h/.cargo/bin/yubihelper agent -D
 Restart=on-failure
+# Neither the agent nor what it starts, its dialogs and `ssh -G`, needs more
+# rights than the service begins with.
+NoNewPrivileges=yes
+# What the agent creates, its socket first of all, is for its user alone.
+UMask=0077
+# No core files: the memory may hold the PIN. The agent sets the same limit
+# for itself; this one holds from the first instruction.
+LimitCORE=0
 
 [Install]
 WantedBy=graphical-session.target
