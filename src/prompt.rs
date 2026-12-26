@@ -183,6 +183,57 @@ pub fn render_pin(details: &Details, request: &str, error: Option<&str>) -> Text
     Text::new(texts.title_pin, lines, details)
 }
 
+/// A request in one line, for the log: who asks, for what, with which key.
+///
+/// A log is kept far longer than a dialog is on screen, and other eyes read
+/// it. So it gets the name of the asking program and not its command line,
+/// which can carry anything. In English, as everything in the log.
+pub fn summary(details: &Details) -> String {
+    let who = match details.chain.first() {
+        Some(client) => format!(
+            "{} (pid {})",
+            untrusted(&client.name, MAX_NAME_LEN),
+            client.pid
+        ),
+        None => "an unidentified process".to_string(),
+    };
+    let what = match &details.target {
+        Target::Login { user, host, .. } => {
+            let user = untrusted(user, MAX_NAME_LEN);
+            let named = |names: &[String]| {
+                format!(
+                    "a login as {user}@{}",
+                    untrusted(&names.join(", "), MAX_COMMAND_LEN)
+                )
+            };
+            let described = |host: &str| format!("a login as {user} to {host}");
+            match host {
+                Host::Named { names, .. } => named(names),
+                Host::Certified { principals, .. } if !principals.is_empty() => named(principals),
+                Host::Certified { .. } => described("a host whose certificate names none"),
+                Host::KnownHashed { .. } => described("a host known_hosts has under a hash"),
+                Host::NotKnown { .. } => described("a host that is not in known_hosts"),
+                Host::BadCertificate { .. } => {
+                    described("a host whose certificate did not pass the check")
+                }
+                Host::Revoked { .. } => described("a host whose key is revoked"),
+                Host::Unbound => described("a host the client did not name"),
+                Host::Mismatch => described("a host that could not be determined"),
+            }
+        }
+        Target::Signature { namespace } => format!(
+            "a signature of data, namespace \"{}\"",
+            untrusted(namespace, MAX_NAME_LEN)
+        ),
+        Target::Other { len } => format!("a signature of arbitrary data, {len} bytes"),
+    };
+    let forwarded = match details.forwarded {
+        true => ", through a forwarded agent",
+        false => "",
+    };
+    format!("{who} asks for {what}{forwarded}, with {}", details.key)
+}
+
 /// Who asks, for what, and with which key.
 fn facts(details: &Details) -> Vec<String> {
     let texts = details.lang.texts();
@@ -549,6 +600,131 @@ mod tests {
                 assert!(!cyrillic(&body), "{lang:?}: {body}");
             }
         }
+    }
+
+    #[test]
+    fn summary_names_the_program_the_destination_and_the_key() {
+        let mut login = details(Target::Login {
+            user: "root".into(),
+            host: Host::Named {
+                names: vec!["db.example.com".into()],
+                fingerprint: "SHA256:host".into(),
+            },
+            host_is_signed: true,
+        });
+        assert_eq!(
+            summary(&login),
+            "ssh (pid 20) asks for a login as root@db.example.com, with YubiKey #1 PIV 9a"
+        );
+        login.forwarded = true;
+        assert_eq!(
+            summary(&login),
+            "ssh (pid 20) asks for a login as root@db.example.com, \
+             through a forwarded agent, with YubiKey #1 PIV 9a"
+        );
+    }
+
+    /// Command lines carry what their authors put there, passwords
+    /// included, and the log outlives the request by months.
+    #[test]
+    fn summary_has_the_name_of_the_program_but_not_its_command_line() {
+        let mut request = details(Target::Signature {
+            namespace: "git".into(),
+        });
+        request.chain = vec![
+            process(20, "ssh -o ProxyCommand=connect --password hunter2 db"),
+            process(10, "deploy --token s3cret"),
+        ];
+        let line = summary(&request);
+        assert_eq!(
+            line,
+            "ssh (pid 20) asks for a signature of data, namespace \"git\", \
+             with YubiKey #1 PIV 9a"
+        );
+        for secret in ["hunter2", "s3cret", "ProxyCommand", "deploy"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+
+    #[test]
+    fn summary_is_one_line_in_english_whatever_is_asked_for() {
+        let login = |host: Host| Target::Login {
+            user: "ro\not".into(),
+            host,
+            host_is_signed: false,
+        };
+        let cyrillic = |text: &str| text.chars().any(|c| ('\u{0400}'..='\u{04ff}').contains(&c));
+        for (target, expected) in [
+            (
+                login(Host::NotKnown {
+                    fingerprint: "f".into(),
+                }),
+                "a login as ro ot to a host that is not in known_hosts",
+            ),
+            (
+                login(Host::KnownHashed {
+                    fingerprint: "f".into(),
+                }),
+                "a login as ro ot to a host known_hosts has under a hash",
+            ),
+            (
+                login(Host::Certified {
+                    principals: vec!["db".into(), "db.example.com".into()],
+                    authority: "a".into(),
+                }),
+                "a login as ro ot@db, db.example.com",
+            ),
+            (
+                login(Host::Certified {
+                    principals: Vec::new(),
+                    authority: "a".into(),
+                }),
+                "a login as ro ot to a host whose certificate names none",
+            ),
+            (
+                login(Host::BadCertificate {
+                    authority: "a".into(),
+                }),
+                "a login as ro ot to a host whose certificate did not pass the check",
+            ),
+            (
+                login(Host::Revoked {
+                    fingerprint: "f".into(),
+                }),
+                "a login as ro ot to a host whose key is revoked",
+            ),
+            (
+                login(Host::Unbound),
+                "a login as ro ot to a host the client did not name",
+            ),
+            (
+                login(Host::Mismatch),
+                "a login as ro ot to a host that could not be determined",
+            ),
+            (
+                Target::Other { len: 12 },
+                "a signature of arbitrary data, 12 bytes",
+            ),
+        ] {
+            // The dialog of these requests is in Russian; the log is not.
+            let line = summary(&details(target));
+            assert_eq!(
+                line,
+                format!("ssh (pid 20) asks for {expected}, with YubiKey #1 PIV 9a")
+            );
+            assert!(!line.contains('\n') && !cyrillic(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn summary_of_a_request_nobody_can_be_named_for_says_so() {
+        let mut request = details(Target::Other { len: 3 });
+        request.chain.clear();
+        assert_eq!(
+            summary(&request),
+            "an unidentified process asks for a signature of arbitrary data, 3 bytes, \
+             with YubiKey #1 PIV 9a"
+        );
     }
 
     #[test]

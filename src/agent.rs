@@ -340,7 +340,8 @@ impl Agent {
             .ok_or(TokenError::UnknownKey)?;
         let details = self.describe(session, &info, &request.data).await;
         let text = prompt::render(&details);
-        log::info!("signature requested\n{}", text.body);
+        log::info!("signature requested: {}", prompt::summary(&details));
+        log::debug!("the dialog of that request:\n{}", text.body);
 
         let reservation = tokio::select! {
             guard = self.device.clone().lock_owned() => guard,

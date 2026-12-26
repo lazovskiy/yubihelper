@@ -147,7 +147,10 @@ which then stays when the command ends. With `-D` or `-d` a second agent is
 an error, as is a socket some other program listens on. The only thing the
 agent replaces at the socket path is a socket of yours that nobody listens on
 any more; a file or a link there is an error and stays. In the background the
-log goes nowhere; run with `-D` or `-d` to read it.
+log goes nowhere; run with `-D` or `-d` to read it. A request takes one line
+there: the program that asks, by name, where the login goes, and the key.
+The whole text of the dialog, command lines included, is logged only with
+`-d`.
 
 As a service of the graphical session (the unit runs `agent -D` and expects
 the binary in `~/.cargo/bin`, where `cargo install` puts it; change
