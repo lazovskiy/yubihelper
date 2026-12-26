@@ -84,7 +84,8 @@ eval $(yubihelper agent)
 ```
 
 On Linux it can run as a service of the graphical session instead, see
-[USAGE.md](USAGE.md#running-the-agent).
+[USAGE.md](USAGE.md#running-the-agent). On GNOME and other Wayland desktops,
+`yubihelper desktop-entry` gives the dialogs their icon in the dock.
 
 **3. Point `ssh` at it** in `~/.ssh/config`, whatever other agent the desktop
 runs:
