@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, Request, Response, SignRequest};
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
+use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, Signature};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
@@ -504,23 +505,49 @@ impl Agent {
         let known = spawn_blocking(move || HostKeys::load(&files))
             .await
             .unwrap_or_else(|_| HostKeys::load(&[]));
-        let key = match &host_key.identity {
-            HostIdentity::Key(key) => key,
+        let fingerprint = |key: &KeyData| key.fingerprint(HashAlg::Sha256).to_string();
+        // A revoked key is refused by `ssh` wherever else it is listed, be
+        // it the key of the host or of the authority that vouches for it.
+        let revoked = match &host_key.identity {
+            HostIdentity::Key(key) => vec![key],
             HostIdentity::Certificate(certificate) => {
-                let authority = certificate
-                    .authority
-                    .fingerprint(HashAlg::Sha256)
-                    .to_string();
-                return if known.is_authority(&certificate.authority) && certificate.is_valid() {
-                    Host::Certified {
-                        principals: certificate.principals.clone(),
-                        authority,
-                    }
-                } else {
-                    Host::BadCertificate { authority }
-                };
+                vec![&certificate.public_key, &certificate.authority]
             }
-        };
+        }
+        .into_iter()
+        .find(|key| known.is_revoked(key));
+        if let Some(key) = revoked {
+            return Host::Revoked {
+                fingerprint: fingerprint(key),
+            };
+        }
+
+        match &host_key.identity {
+            HostIdentity::Key(key) => self.named(&known, key, chain).await,
+            HostIdentity::Certificate(certificate) => {
+                let authority = fingerprint(&certificate.authority);
+                let principals = certificate
+                    .is_valid()
+                    .then(|| known.certified(&certificate.authority, &certificate.principals))
+                    .flatten();
+                if let Some(principals) = principals {
+                    return Host::Certified {
+                        principals,
+                        authority,
+                    };
+                }
+                // As `ssh` does with a certificate it cannot accept: the key
+                // in it is looked up like any other host key.
+                match self.named(&known, &certificate.public_key, chain).await {
+                    Host::NotKnown { .. } => Host::BadCertificate { authority },
+                    host => host,
+                }
+            }
+        }
+    }
+
+    /// Names a host by its key, as `known_hosts` lists it.
+    async fn named(&self, known: &HostKeys, key: &KeyData, chain: &[Process]) -> Host {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
 
         let target = chain

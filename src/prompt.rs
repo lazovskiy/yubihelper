@@ -58,13 +58,17 @@ pub enum Host {
     /// The host key is not in `known_hosts`.
     NotKnown { fingerprint: String },
     /// The server presented a valid certificate of an authority that
-    /// `known_hosts` trusts.
+    /// `known_hosts` trusts for these names. No names: the certificate is
+    /// good for any host of that authority.
     Certified {
         principals: Vec<String>,
         authority: String,
     },
     /// The server presented a certificate that cannot be trusted.
     BadCertificate { authority: String },
+    /// `known_hosts` revokes the key of the host or of the authority that
+    /// signed its certificate.
+    Revoked { fingerprint: String },
     /// The client did not say which host it is talking to.
     Unbound,
     /// The session the client announced is not the one being signed.
@@ -247,7 +251,10 @@ fn facts(details: &Details) -> Vec<String> {
                     principals,
                     authority,
                 } => {
-                    lines.push(to(&untrusted(&principals.join(", "), MAX_COMMAND_LEN)));
+                    lines.push(match principals.as_slice() {
+                        [] => to(texts.host_any),
+                        names => to(&untrusted(&names.join(", "), MAX_COMMAND_LEN)),
+                    });
                     lines.push(format!(
                         "{indent}{}",
                         fill(texts.cert_trusted, &[("ca", authority)])
@@ -256,6 +263,10 @@ fn facts(details: &Details) -> Vec<String> {
                 Host::BadCertificate { authority } => {
                     lines.push(to(texts.host_unknown));
                     lines.push(warning(fill(texts.cert_bad, &[("ca", authority)])));
+                }
+                Host::Revoked { fingerprint } => {
+                    lines.push(to(texts.host_unknown));
+                    lines.push(warning(fill(texts.key_revoked, &[("fp", fingerprint)])));
                 }
                 Host::Unbound => lines.push(to(texts.host_unbound)),
                 Host::Mismatch => {
@@ -480,6 +491,64 @@ mod tests {
         assert!(body.contains("Куда: root@db.example.com, db"));
         assert!(body.contains("подписан доверенным CA SHA256:ca"));
         assert!(!body.contains("ВНИМАНИЕ"));
+    }
+
+    #[test]
+    fn certificate_without_principals_is_said_to_be_for_any_host() {
+        let body = render(&details(Target::Login {
+            user: "root".into(),
+            host: Host::Certified {
+                principals: Vec::new(),
+                authority: "SHA256:ca".into(),
+            },
+            host_is_signed: true,
+        }))
+        .body;
+        assert!(body.contains("Куда: root@<любой хост: в сертификате имён нет>"));
+        assert!(body.contains("подписан доверенным CA SHA256:ca"));
+    }
+
+    #[test]
+    fn revoked_key_is_a_warning_and_names_no_host() {
+        let body = render(&details(Target::Login {
+            user: "root".into(),
+            host: Host::Revoked {
+                fingerprint: "SHA256:gone".into(),
+            },
+            host_is_signed: true,
+        }))
+        .body;
+        assert!(body.contains("Куда: root@<неизвестный хост>"));
+        assert!(body.contains("ВНИМАНИЕ"));
+        assert!(body.contains("ключ SHA256:gone отозван в known_hosts"));
+    }
+
+    #[test]
+    fn new_host_states_do_not_mix_languages() {
+        let cyrillic = |text: &str| text.chars().any(|c| ('\u{0400}'..='\u{04ff}').contains(&c));
+        for host in [
+            Host::Revoked {
+                fingerprint: "f".into(),
+            },
+            Host::Certified {
+                principals: Vec::new(),
+                authority: "a".into(),
+            },
+        ] {
+            for lang in [Lang::En, Lang::Fi] {
+                let mut details = Details {
+                    lang,
+                    ..details(Target::Login {
+                        user: "u".into(),
+                        host: host.clone(),
+                        host_is_signed: true,
+                    })
+                };
+                details.chain.clear();
+                let body = render(&details).body;
+                assert!(!cyrillic(&body), "{lang:?}: {body}");
+            }
+        }
     }
 
     #[test]

@@ -34,8 +34,10 @@ struct Entry {
 
 pub struct HostKeys {
     entries: Vec<Entry>,
-    /// Keys of `@cert-authority` lines.
-    authorities: Vec<KeyData>,
+    /// `@cert-authority` lines: the key and the hosts it may certify.
+    authorities: Vec<Entry>,
+    /// Keys of `@revoked` lines.
+    revoked: Vec<KeyData>,
 }
 
 impl HostKeys {
@@ -57,27 +59,60 @@ impl HostKeys {
     pub fn parse(content: &str) -> Self {
         let mut entries = Vec::new();
         let mut authorities = Vec::new();
+        let mut revoked = Vec::new();
         for entry in KnownHosts::new(content).filter_map(Result::ok) {
             let key = entry.public_key().key_data().clone();
+            let patterns = entry.host_patterns().clone();
             match entry.marker() {
-                None => entries.push(Entry {
-                    patterns: entry.host_patterns().clone(),
-                    key,
-                }),
-                Some(Marker::CertAuthority) => authorities.push(key),
-                // A revoked key identifies no host.
-                Some(Marker::Revoked) => {}
+                None => entries.push(Entry { patterns, key }),
+                Some(Marker::CertAuthority) => authorities.push(Entry { patterns, key }),
+                // A revoked key identifies no host, whatever names its line has.
+                Some(Marker::Revoked) => revoked.push(key),
             }
         }
         Self {
             entries,
             authorities,
+            revoked,
         }
     }
 
     /// Whether `known_hosts` trusts this key to sign host certificates.
     pub fn is_authority(&self, key: &KeyData) -> bool {
-        self.authorities.contains(key)
+        self.authorities
+            .iter()
+            .any(|authority| &authority.key == key)
+    }
+
+    /// Whether a `@revoked` line withdraws this key. `ssh` refuses such a
+    /// key as a host key and as an authority, wherever else it is listed.
+    pub fn is_revoked(&self, key: &KeyData) -> bool {
+        self.revoked.contains(key)
+    }
+
+    /// The names a certificate signed by `authority` stands for.
+    ///
+    /// A `@cert-authority` line trusts its key for the hosts the line
+    /// names, so only the principals those names cover count. `None` means
+    /// the certificate names no host: the key is not an authority here, or
+    /// none of the principals is within what it may certify. A certificate
+    /// without principals is good for every host of its authority and
+    /// gives an empty list.
+    pub fn certified(&self, authority: &KeyData, principals: &[String]) -> Option<Vec<String>> {
+        let lines: Vec<&Entry> = self
+            .authorities
+            .iter()
+            .filter(|line| &line.key == authority)
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = principals
+            .iter()
+            .filter(|name| lines.iter().any(|line| covers(&line.patterns, name)))
+            .cloned()
+            .collect();
+        (principals.is_empty() || !names.is_empty()).then_some(names)
     }
 
     pub fn lookup(&self, key: &KeyData, candidates: &[String]) -> HostMatch {
@@ -107,6 +142,55 @@ impl HostKeys {
             (true, false) => HostMatch::Named(names),
         }
     }
+}
+
+/// Whether the host names of a `known_hosts` line include `name`, read the
+/// way `ssh` reads them: `*` and `?` are wildcards, and a pattern that
+/// starts with `!` excludes what it matches from the whole line.
+fn covers(patterns: &HostPatterns, name: &str) -> bool {
+    match patterns {
+        HostPatterns::Patterns(patterns) => {
+            let name = name.to_lowercase();
+            let matches = |pattern: &str| wildcard_matches(&pattern.to_lowercase(), &name);
+            let (excluding, including): (Vec<&str>, Vec<&str>) = patterns
+                .iter()
+                .map(|pattern| pattern.as_str())
+                .partition(|pattern| pattern.starts_with('!'));
+            !excluding.iter().any(|pattern| matches(&pattern[1..]))
+                && including.iter().any(|pattern| matches(pattern))
+        }
+        HostPatterns::HashedName { salt, hash } => hashed_name_matches(salt, hash, name),
+    }
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    // Where to resume when the text stops fitting: after the last `*`,
+    // with one more character of the text given to it.
+    let mut resume: Option<(usize, usize)> = None;
+    let (mut p, mut t) = (0, 0);
+    while t < text.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                resume = Some((p + 1, t));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match resume {
+                Some((after_star, taken)) => {
+                    resume = Some((after_star, taken + 1));
+                    p = after_star;
+                    t = taken + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
 }
 
 fn hashed_name_matches(salt: &[u8], hash: &[u8; 20], name: &str) -> bool {
@@ -359,6 +443,92 @@ mod tests {
         assert_eq!(hosts.lookup(&key(KEY_B), &[]), HostMatch::Unknown);
         assert!(hosts.is_authority(&key(KEY_B)));
         assert!(!hosts.is_authority(&key(KEY_A)));
+    }
+
+    #[test]
+    fn revoked_key_is_revoked_wherever_else_it_is_listed() {
+        let hosts = host_keys(&format!(
+            "db.example.com {KEY_A}\n@revoked * {KEY_A}\n@cert-authority * {KEY_B}\n"
+        ));
+        assert!(hosts.is_revoked(&key(KEY_A)));
+        assert!(!hosts.is_revoked(&key(KEY_B)));
+
+        let revoked_authority =
+            host_keys(&format!("@cert-authority * {KEY_B}\n@revoked * {KEY_B}\n"));
+        assert!(revoked_authority.is_revoked(&key(KEY_B)));
+    }
+
+    #[test]
+    fn authority_certifies_only_the_hosts_its_line_names() {
+        let hosts = host_keys(&format!(
+            "@cert-authority *.dev.example.com,!build.dev.example.com {KEY_B}\n"
+        ));
+        let certified = |principals: &[&str]| hosts.certified(&key(KEY_B), &names(principals));
+        assert_eq!(
+            certified(&["db.dev.example.com"]),
+            Some(names(&["db.dev.example.com"]))
+        );
+        // A name is matched without regard to case, as host names are.
+        assert_eq!(
+            certified(&["DB.Dev.Example.COM"]),
+            Some(names(&["DB.Dev.Example.COM"]))
+        );
+        // Of several principals those outside the line are left out.
+        assert_eq!(
+            certified(&["db.prod.example.com", "db.dev.example.com"]),
+            Some(names(&["db.dev.example.com"]))
+        );
+        assert_eq!(certified(&["db.prod.example.com"]), None);
+        assert_eq!(certified(&["build.dev.example.com"]), None);
+        // No principals: any host of this authority, none of them by name.
+        assert_eq!(certified(&[]), Some(Vec::new()));
+        // A key that is no authority certifies nothing.
+        assert_eq!(
+            hosts.certified(&key(KEY_A), &names(&["db.dev.example.com"])),
+            None
+        );
+        assert_eq!(hosts.certified(&key(KEY_A), &[]), None);
+    }
+
+    #[test]
+    fn authority_may_be_given_hosts_on_several_lines_and_under_a_hash() {
+        let hosts = host_keys(&format!(
+            "@cert-authority a.example.com {KEY_B}\n@cert-authority {} {KEY_B}\n",
+            hashed("b.example.com", b"salt-salt-salt-salt!")
+        ));
+        assert_eq!(
+            hosts.certified(
+                &key(KEY_B),
+                &names(&["a.example.com", "b.example.com", "c.example.com"])
+            ),
+            Some(names(&["a.example.com", "b.example.com"]))
+        );
+    }
+
+    #[test]
+    fn wildcards_are_those_of_ssh() {
+        for (pattern, text, matches) in [
+            ("*", "db.example.com", true),
+            ("*", "", true),
+            ("*.example.com", "db.example.com", true),
+            ("*.example.com", "example.com", false),
+            ("*.example.com", "db.example.org", false),
+            ("db?.example.com", "db1.example.com", true),
+            ("db?.example.com", "db.example.com", false),
+            ("db*.example.*", "db-1.example.co.uk", true),
+            ("a*b*c", "aXbXbXc", true),
+            ("a*b*c", "aXbXbX", false),
+            ("db.example.com", "db.example.com", true),
+            ("db.example.com", "db.example.com.evil.org", false),
+            ("", "", true),
+            ("", "a", false),
+        ] {
+            assert_eq!(
+                wildcard_matches(pattern, text),
+                matches,
+                "{pattern:?} {text:?}"
+            );
+        }
     }
 
     fn target(cmdline: &str) -> ClientTarget {

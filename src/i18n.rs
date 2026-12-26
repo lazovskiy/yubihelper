@@ -105,6 +105,7 @@ pub struct Texts {
     pub who_unknown: &'static str,
     pub where_to: &'static str,
     pub host_hashed: &'static str,
+    pub host_any: &'static str,
     pub host_unknown: &'static str,
     pub host_unbound: &'static str,
     pub host_mismatch: &'static str,
@@ -116,6 +117,8 @@ pub struct Texts {
     pub cert_trusted: &'static str,
     /// `{ca}`.
     pub cert_bad: &'static str,
+    /// `{fp}`.
+    pub key_revoked: &'static str,
     pub session_mismatch: &'static str,
     pub host_unsigned: &'static str,
     pub what: &'static str,
@@ -138,7 +141,7 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 32] {
+    pub fn all(&self) -> [&'static str; 34] {
         [
             self.title_touch,
             self.title_pin,
@@ -151,6 +154,7 @@ impl Texts {
             self.who_unknown,
             self.where_to,
             self.host_hashed,
+            self.host_any,
             self.host_unknown,
             self.host_unbound,
             self.host_mismatch,
@@ -158,6 +162,7 @@ impl Texts {
             self.host_key_unknown,
             self.cert_trusted,
             self.cert_bad,
+            self.key_revoked,
             self.session_mismatch,
             self.host_unsigned,
             self.what,
@@ -188,6 +193,7 @@ static EN: Texts = Texts {
     who_unknown: "process not identified",
     where_to: "Where: ",
     host_hashed: "<name hidden by a hash>",
+    host_any: "<any host: the certificate names none>",
     host_unknown: "<unknown host>",
     host_unbound: "<host not named by the client>",
     host_mismatch: "<host not determined>",
@@ -195,6 +201,7 @@ static EN: Texts = Texts {
     host_key_unknown: "host key {fp} is not in known_hosts",
     cert_trusted: "host certificate is signed by the trusted CA {ca}",
     cert_bad: "host certificate from CA {ca} did not pass the check",
+    key_revoked: "the key {fp} is revoked in known_hosts",
     session_mismatch: "the client announced a session other than the one it signs",
     host_unsigned: "the host is named by the client, the signature itself does not have it",
     what: "What:  ",
@@ -223,6 +230,7 @@ static RU: Texts = Texts {
     who_unknown: "процесс не определён",
     where_to: "Куда: ",
     host_hashed: "<имя скрыто хэшем>",
+    host_any: "<любой хост: в сертификате имён нет>",
     host_unknown: "<неизвестный хост>",
     host_unbound: "<хост не указан клиентом>",
     host_mismatch: "<хост не определён>",
@@ -230,6 +238,7 @@ static RU: Texts = Texts {
     host_key_unknown: "host key {fp} нет в known_hosts",
     cert_trusted: "сертификат хоста подписан доверенным CA {ca}",
     cert_bad: "сертификат хоста от CA {ca} не прошёл проверку",
+    key_revoked: "ключ {fp} отозван в known_hosts",
     session_mismatch: "клиент заявил другую сессию, чем подписывает",
     host_unsigned: "хост назван клиентом, в самой подписи его нет",
     what: "Что:  ",
@@ -258,6 +267,7 @@ static FI: Texts = Texts {
     who_unknown: "prosessia ei tunnistettu",
     where_to: "Minne:  ",
     host_hashed: "<nimi on tiivisteen takana>",
+    host_any: "<mikä tahansa palvelin: varmenteessa ei ole nimiä>",
     host_unknown: "<tuntematon palvelin>",
     host_unbound: "<asiakas ei ilmoittanut palvelinta>",
     host_mismatch: "<palvelinta ei voitu määrittää>",
@@ -265,6 +275,7 @@ static FI: Texts = Texts {
     host_key_unknown: "host key {fp} puuttuu known_hosts:sta",
     cert_trusted: "palvelimen varmenteen on allekirjoittanut luotettu CA {ca}",
     cert_bad: "palvelimen varmenne (CA {ca}) ei läpäissyt tarkistusta",
+    key_revoked: "avain {fp} on mitätöity known_hosts:ssa",
     session_mismatch: "asiakas ilmoitti eri istunnon kuin sen, jota se allekirjoittaa",
     host_unsigned: "palvelimen ilmoitti asiakas, itse allekirjoituksessa sitä ei ole",
     what: "Mitä:   ",

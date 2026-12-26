@@ -997,6 +997,197 @@ async fn direct_login_without_host_in_the_signature_is_marked_as_client_claim() 
     );
 }
 
+/// A session announcement for a host that presented `host_blob`, a key or a
+/// certificate, and proved the session with `signer`.
+fn bind_message_for(host_blob: &[u8], signer: &PrivateKey, session_id: &[u8]) -> Vec<u8> {
+    use ssh_agent_lib::ssh_encoding::Encode;
+    let signature: Signature = signer.try_sign(session_id).unwrap();
+    let mut signature_blob = Vec::new();
+    signature.encode(&mut signature_blob).unwrap();
+
+    let mut message = vec![SSH_AGENTC_EXTENSION];
+    put_string(&mut message, b"session-bind@openssh.com");
+    put_string(&mut message, host_blob);
+    put_string(&mut message, session_id);
+    put_string(&mut message, &signature_blob);
+    message.push(0);
+    message
+}
+
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0);
+    for byte in text.bytes().filter(|b| *b != b'=') {
+        let value = ALPHABET.iter().position(|a| *a == byte).unwrap() as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// A host whose key `name` has a certificate for `principals` from an
+/// authority of its own, `name-ca`.
+struct CertifiedHost {
+    key: PrivateKey,
+    /// The certificate as the host presents it.
+    certificate: Vec<u8>,
+    /// The public key of the host and of the authority, as `known_hosts` has them.
+    public: String,
+    authority: String,
+}
+
+async fn certified_host(harness: &Harness, name: &str, principals: &str) -> CertifiedHost {
+    let authority = format!("{name}-ca");
+    for file in [name, authority.as_str()] {
+        run(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(harness.path(file)))
+        .await
+        .unwrap();
+    }
+    run(harness.command("ssh-keygen").args([
+        "-q",
+        "-s",
+        &authority,
+        "-h",
+        "-I",
+        "test-host",
+        "-n",
+        principals,
+        &format!("{name}.pub"),
+    ]))
+    .await
+    .unwrap();
+    let read = |file: String| std::fs::read_to_string(harness.path(&file)).unwrap();
+    let certificate = read(format!("{name}-cert.pub"));
+    CertifiedHost {
+        key: PrivateKey::read_openssh_file(&harness.path(name)).unwrap(),
+        certificate: base64_decode(certificate.split_whitespace().nth(1).unwrap()),
+        public: read(format!("{name}.pub")),
+        authority: read(format!("{authority}.pub")),
+    }
+}
+
+/// The dialog of a login that a direct client announced for `host_blob`.
+async fn dialog_of_a_login_to(harness: &Harness, host_blob: &[u8], signer: &PrivateKey) -> String {
+    let mut client = RawClient::connect(harness).await;
+    assert_eq!(
+        client
+            .request(&bind_message_for(host_blob, signer, b"session-1"))
+            .await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client.sign_login(harness, b"session-1", None).await,
+        SSH_AGENT_SIGN_RESPONSE
+    );
+    only_dialog(harness)
+}
+
+async fn host_trust_harness() -> Harness {
+    Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(200),
+        DialogBehaviour::Stay,
+    )
+    .await
+}
+
+/// `ssh` refuses a revoked host key even when an older line still lists it:
+/// that is the key somebody may have stolen.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_host_key_is_called_out_though_known_hosts_also_lists_it() {
+    let harness = host_trust_harness().await;
+    let server = trusted_host(&harness, "db.example.com").await;
+    let public = std::fs::read_to_string(harness.path("db.example.com.pub")).unwrap();
+    let mut known = std::fs::read_to_string(harness.path("known_hosts")).unwrap();
+    known.push_str(&format!("@revoked * {public}"));
+    std::fs::write(harness.path("known_hosts"), known).unwrap();
+
+    let blob = key_blob(server.public_key().key_data());
+    let text = dialog_of_a_login_to(&harness, &blob, &server).await;
+    let fingerprint = server.public_key().fingerprint(Default::default());
+    assert!(
+        text.contains(&format!("ключ {fingerprint} отозван в known_hosts")),
+        "{text}"
+    );
+    assert!(text.contains("ВНИМАНИЕ"), "{text}");
+    assert!(!text.contains("db.example.com"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_of_a_revoked_authority_names_no_host() {
+    let harness = host_trust_harness().await;
+    let host = certified_host(&harness, "db", "db.example.com").await;
+    std::fs::write(
+        harness.path("known_hosts"),
+        format!("@cert-authority * {0}@revoked * {0}", host.authority),
+    )
+    .unwrap();
+
+    let text = dialog_of_a_login_to(&harness, &host.certificate, &host.key).await;
+    assert!(text.contains("отозван в known_hosts"), "{text}");
+    assert!(text.contains("ВНИМАНИЕ"), "{text}");
+    assert!(!text.contains("db.example.com"), "{text}");
+}
+
+/// An authority trusted for some hosts cannot vouch for others.
+#[tokio::test(flavor = "multi_thread")]
+async fn authority_names_only_the_hosts_it_is_trusted_for() {
+    let harness = host_trust_harness().await;
+    let host = certified_host(&harness, "db", "db.prod.example.com,db.dev.example.com").await;
+    std::fs::write(
+        harness.path("known_hosts"),
+        format!("@cert-authority *.dev.example.com {}", host.authority),
+    )
+    .unwrap();
+
+    let text = dialog_of_a_login_to(&harness, &host.certificate, &host.key).await;
+    assert!(text.contains("Куда: root@db.dev.example.com\n"), "{text}");
+    assert!(!text.contains("db.prod.example.com"), "{text}");
+    assert!(text.contains("подписан доверенным CA SHA256:"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_for_hosts_outside_its_authority_is_not_trusted() {
+    let harness = host_trust_harness().await;
+    let host = certified_host(&harness, "db", "db.prod.example.com").await;
+    std::fs::write(
+        harness.path("known_hosts"),
+        format!("@cert-authority *.dev.example.com {}", host.authority),
+    )
+    .unwrap();
+
+    let text = dialog_of_a_login_to(&harness, &host.certificate, &host.key).await;
+    assert!(text.contains("не прошёл проверку"), "{text}");
+    assert!(text.contains("ВНИМАНИЕ"), "{text}");
+    assert!(!text.contains("db.prod.example.com"), "{text}");
+}
+
+/// As `ssh` does: a certificate it has no authority for is no reason to
+/// distrust a host whose key `known_hosts` lists.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_with_a_certificate_of_an_unknown_authority_is_named_by_its_key() {
+    let harness = host_trust_harness().await;
+    let host = certified_host(&harness, "db", "db.internal").await;
+    std::fs::write(
+        harness.path("known_hosts"),
+        format!("db.example.com {}", host.public),
+    )
+    .unwrap();
+
+    let text = dialog_of_a_login_to(&harness, &host.certificate, &host.key).await;
+    assert!(text.contains("Куда: root@db.example.com\n"), "{text}");
+    assert!(text.contains("есть в known_hosts"), "{text}");
+    assert!(!text.contains("ВНИМАНИЕ"), "{text}");
+    assert!(!text.contains("db.internal"), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forwarding_host_cannot_pass_itself_off_as_the_destination() {
     let harness = Harness::start(

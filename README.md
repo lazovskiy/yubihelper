@@ -36,7 +36,11 @@ in askpass and then a touch, twice for a login through a jump host.
   `known_hosts`; with `HashKnownHosts yes` the names from the command line and
   from `ssh -G` are checked against the hashes. A server with a host
   certificate is named by the certificate's principals, if the certificate is
-  valid and its authority is a `@cert-authority` in `known_hosts`.
+  valid and its authority is a `@cert-authority` in `known_hosts`; only the
+  principals that the hosts of that line cover are shown. A certificate that
+  does not pass is set aside and the key in it is looked up like any other
+  host key, which is what `ssh` does. A key that a `@revoked` line withdraws,
+  of a host or of an authority, names nothing and is called out.
 - Through a forwarded agent the host in the middle relays the requests. The
   dialog says so, and names the destination only when the signed data itself
   carries the host key; what the relaying host merely claims is not shown.

@@ -25,6 +25,9 @@ pub struct HostCertificate {
     is_host_certificate: bool,
     valid_after: u64,
     valid_before: u64,
+    /// Critical options are conditions a reader must refuse the certificate
+    /// over when it does not know them. None is defined for hosts.
+    has_critical_options: bool,
     signature_is_valid: bool,
 }
 
@@ -71,7 +74,7 @@ impl HostCertificate {
         };
         let valid_after = u64::decode(reader).ok()?;
         let valid_before = u64::decode(reader).ok()?;
-        let _critical_options = Vec::<u8>::decode(reader).ok()?;
+        let critical_options = Vec::<u8>::decode(reader).ok()?;
         let _extensions = Vec::<u8>::decode(reader).ok()?;
         let _reserved = Vec::<u8>::decode(reader).ok()?;
         let authority = decode_key(&Vec::<u8>::decode(reader).ok()?)?;
@@ -92,19 +95,22 @@ impl HostCertificate {
             is_host_certificate: cert_type == CERT_TYPE_HOST,
             valid_after,
             valid_before,
+            has_critical_options: !critical_options.is_empty(),
             signature_is_valid,
         })
     }
 
     /// The certificate is a host certificate, correctly signed by its
-    /// authority and within its validity period. Whether the authority is
-    /// to be trusted is for the caller to decide.
+    /// authority, within its validity period and without conditions this
+    /// code does not know. Whether the authority is to be trusted is for
+    /// the caller to decide.
     pub fn is_valid(&self) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         self.is_host_certificate
             && self.signature_is_valid
+            && !self.has_critical_options
             && self.valid_after <= now
             && now < self.valid_before
     }
@@ -209,6 +215,20 @@ mod tests {
 
         let user = issue(dir.path(), "ed25519", &[]);
         assert!(!HostCertificate::decode(&user).unwrap().is_valid());
+    }
+
+    /// `ssh` refuses a host certificate that carries any critical option.
+    #[test]
+    fn certificate_with_a_critical_option_is_not_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = issue(
+            dir.path(),
+            "ed25519",
+            &["-h", "-O", "critical:verify-required@example.com=yes"],
+        );
+        let certificate = HostCertificate::decode(&blob).unwrap();
+        assert_eq!(certificate.principals, ["db.example.com", "db"]);
+        assert!(!certificate.is_valid());
     }
 
     #[test]
