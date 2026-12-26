@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +28,7 @@ use crate::hosts::{ClientTarget, HostKeys, HostMatch};
 use crate::i18n::Lang;
 use crate::peer::{self, Process};
 use crate::pin::{Pin, PinEntry};
+use crate::platform;
 use crate::prompt::{self, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
 use crate::tags::{self, Marks};
@@ -153,11 +154,21 @@ impl Agent {
     }
 
     async fn connection(self: Arc<Self>, stream: UnixStream) {
-        let peer_pid = stream
-            .peer_cred()
-            .ok()
-            .and_then(|cred| cred.pid())
-            .and_then(|pid| u32::try_from(pid).ok());
+        // The mode of the socket file keeps other users out, but the file is
+        // only as private as its directory. Who is really there, the kernel
+        // tells.
+        let peer = match stream.peer_cred() {
+            Ok(peer) if peer_allowed(peer.uid(), platform::user_id()) => peer,
+            Ok(peer) => {
+                log::warn!("connection of another user (uid {}) refused", peer.uid());
+                return;
+            }
+            Err(e) => {
+                log::warn!("connection refused, who connected is not known: {e}");
+                return;
+            }
+        };
+        let peer_pid = peer.pid().and_then(|pid| u32::try_from(pid).ok());
         let mut session = Session {
             peer_pid,
             binds: Vec::new(),
@@ -538,6 +549,11 @@ impl Session {
     }
 }
 
+/// Who may talk to the agent: its own user and root, as with `ssh-agent`.
+fn peer_allowed(peer_uid: u32, own_uid: u32) -> bool {
+    peer_uid == own_uid || peer_uid == 0
+}
+
 /// Records a session the client announced, after checking the server's signature.
 fn bind_session(session: &mut Session, extension: &Extension) -> Response {
     if extension.name != SESSION_BIND {
@@ -628,12 +644,62 @@ pub fn bind_std(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
             ),
         });
     }
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
+    remove_stale_socket(path)?;
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Removes the socket a previous agent left at `path`.
+///
+/// Nobody listens there, the caller has checked. Only a socket of this user
+/// is removed: anything else at that path is not the agent's to delete.
+fn remove_stale_socket(path: &Path) -> io::Result<()> {
+    let found = match std::fs::symlink_metadata(path) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !found.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a socket", path.display()),
+        ));
+    }
+    if found.uid() != platform::user_id() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("the socket {} belongs to another user", path.display()),
+        ));
+    }
+    std::fs::remove_file(path)
+}
+
+/// The file of a socket, as told from another file that took its place
+/// under the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketFile {
+    device: u64,
+    inode: u64,
+}
+
+impl SocketFile {
+    /// The file that is at `path` now.
+    pub fn at(path: &Path) -> io::Result<Self> {
+        let found = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            device: found.dev(),
+            inode: found.ino(),
+        })
+    }
+
+    /// Removes the file at `path` if it is still this one. A socket another
+    /// agent has bound there since is that agent's and stays.
+    pub fn remove(self, path: &Path) {
+        if Self::at(path).is_ok_and(|now| now == self) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Hands a socket made by [`bind_std`] to the async runtime.
@@ -647,4 +713,74 @@ pub fn listen(listener: std::os::unix::net::UnixListener) -> io::Result<UnixList
 pub fn running(path: &Path) -> Option<io::Result<u32>> {
     let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
     Some(tags::agent_pid(stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_and_root_may_connect() {
+        assert!(peer_allowed(1000, 1000));
+        assert!(peer_allowed(0, 1000));
+        assert!(!peer_allowed(1001, 1000));
+        assert!(!peer_allowed(1000, 0));
+    }
+
+    #[test]
+    fn socket_left_by_a_finished_agent_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists(), "the file outlives its listener");
+
+        let listener = bind_std(&path).expect("the stale socket is replaced");
+        drop(listener);
+    }
+
+    #[test]
+    fn file_in_the_way_of_the_socket_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "not a socket").unwrap();
+
+        let error = bind_std(&path).expect_err("a file is not replaced");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
+    }
+
+    #[test]
+    fn link_in_the_way_of_the_socket_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        let link = dir.path().join("agent.sock");
+        std::fs::write(&file, "not a socket").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let error = bind_std(&link).expect_err("a link is not replaced");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a socket");
+    }
+
+    #[test]
+    fn agent_removes_its_own_socket_file_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+
+        let first = bind_std(&path).unwrap();
+        let first_file = SocketFile::at(&path).unwrap();
+        // The file is deleted behind the back of the first agent, and a
+        // second one binds the same path while the first still runs.
+        std::fs::remove_file(&path).unwrap();
+        let second = bind_std(&path).unwrap();
+        let second_file = SocketFile::at(&path).unwrap();
+        assert_ne!(first_file, second_file);
+
+        first_file.remove(&path);
+        assert!(path.exists(), "the socket of the second agent stays");
+        second_file.remove(&path);
+        assert!(!path.exists());
+        drop((first, second));
+    }
 }

@@ -15,6 +15,12 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
+/// The user this process acts as.
+pub fn user_id() -> u32 {
+    // SAFETY: takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Command line that runs a dialog of this program, see `ui`.
 ///
 /// The program is started by the path it runs from, not looked up by name:

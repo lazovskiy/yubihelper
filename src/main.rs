@@ -242,7 +242,10 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     if options.kill {
         return kill_agent(shell);
     }
-    let path = options.socket.unwrap_or_else(|| config.socket_path());
+    // In the background the agent leaves the directory it was started in:
+    // the path it announces and removes in the end must not depend on that.
+    let path = std::path::absolute(options.socket.unwrap_or_else(|| config.socket_path()))
+        .context("resolving the socket path")?;
     // The language of the terminal the agent is started from.
     let lang = Lang::from_env();
     let settings = Settings {
@@ -281,6 +284,8 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     // Everything that can fail for a reason the user should read about
     // happens before the agent leaves the terminal.
     let listener = agent::bind_std(&path).with_context(|| format!("binding {}", path.display()))?;
+    let socket_file =
+        agent::SocketFile::at(&path).with_context(|| format!("looking at {}", path.display()))?;
 
     let mut watched_parent = None;
     if !options.command.is_empty() {
@@ -347,7 +352,7 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
             _ = hangup.recv() => Ok(()),
             () = orphaned => Ok(()),
         };
-        let _ = std::fs::remove_file(&path);
+        socket_file.remove(&path);
         result
     });
     // A signature may still be waiting for a touch on a blocking thread.

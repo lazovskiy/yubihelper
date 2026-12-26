@@ -488,3 +488,92 @@ fn life_of_the_pin_is_taken_in_the_forms_of_ssh_agent() {
         assert_eq!(output.status.success(), accepted, "{life}");
     }
 }
+
+#[test]
+fn relative_socket_path_is_announced_and_removed_as_the_full_one() {
+    let mut place = Place::new();
+    // What the agent finds as its current directory has no links in it.
+    let dir = std::fs::canonicalize(place.dir.path()).unwrap();
+    let socket = dir.join("agent.sock");
+    let output = Command::new(BIN)
+        .arg("--config")
+        .arg(dir.join("config.toml"))
+        .args(["agent", "-a", "agent.sock"])
+        .current_dir(&dir)
+        .env("SHELL", "/bin/sh")
+        .env_remove("SSH_AGENT_PID")
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let pid = announced_pid(text(&output.stdout));
+    place.agents.push(pid);
+    // The background agent has left `dir`: only the full path leads back.
+    assert!(
+        text(&output.stdout).starts_with(&format!(
+            "SSH_AUTH_SOCK={}; export SSH_AUTH_SOCK;\n",
+            socket.display()
+        )),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(matches!(answer_to_request_identities(&socket), 5 | 12));
+
+    let killed = place
+        .agent(&["-k"])
+        .env("SSH_AGENT_PID", pid.to_string())
+        .output()
+        .unwrap();
+    assert!(killed.status.success(), "{}", text(&killed.stderr));
+    wait_until("the agent removes its socket", || !socket.exists());
+}
+
+/// What a command that ends by itself printed. A test fails here, rather
+/// than hangs, when an agent that had to refuse to start stays in the
+/// foreground.
+fn output_of(command: &mut Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the command did not end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn file_at_the_socket_path_is_refused_and_kept() {
+    let mut place = Place::new();
+    std::fs::write(place.socket(), "not a socket").unwrap();
+
+    for args in [&["-D"][..], &[][..], &["true"][..]] {
+        let output = output_of(&mut place.agent(args));
+        // An agent that went to the background all the same ends with the test.
+        place.agents.extend(
+            text(&output.stdout)
+                .lines()
+                .find_map(|line| line.strip_prefix("SSH_AGENT_PID=")?.split(';').next())
+                .and_then(|pid| pid.parse::<u32>().ok()),
+        );
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(text(&output.stdout), "", "{args:?}");
+        assert!(
+            text(&output.stderr).contains("is not a socket"),
+            "{}",
+            text(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(place.socket()).unwrap(),
+            "not a socket",
+            "{args:?}"
+        );
+    }
+}
