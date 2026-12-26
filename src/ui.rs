@@ -14,15 +14,35 @@ use crate::i18n::Lang;
 use crate::locked;
 use crate::platform;
 
-/// Width of the dialog content; longer lines wrap. The longest of the usual
-/// lines, the warning about a host key with its fingerprint, fits in every
-/// language.
+/// Greatest width of the dialog content; longer lines wrap. The longest of
+/// the usual lines, the warning about a host key with its fingerprint, fits
+/// in every language. A dialog with shorter lines is as narrow as they are.
 const CONTENT_WIDTH: f32 = 816.0;
+/// Narrowest window: a few words and the buttons still look like a dialog.
+const MIN_WIDTH: f32 = 440.0;
+const HEADING_FONT: f32 = 18.0;
+/// Space an empty line of the text stands for.
+const PARAGRAPH_GAP: f32 = 8.0;
 const MARGIN: f32 = 16.0;
 /// Space between the text and the controls.
 const GAP: f32 = 12.0;
 /// Height of what is in the title bar.
-const TITLE_HEIGHT: f32 = 22.0;
+const TITLE_HEIGHT: f32 = 24.0;
+/// Space around what is in the title bar: above, below, and to the right of
+/// the close button, which so sits at the same distance from all three edges.
+const TITLE_PAD: f32 = 6.0;
+const TITLE_FONT: f32 = 16.0;
+/// How far inside its square the cross of the close button is drawn.
+const CROSS_INSET: f32 = TITLE_HEIGHT * 0.3;
+const BUTTON_FONT: f32 = 15.0;
+/// Side of the window icon in pixels: enough for a dock.
+const ICON_SIZE: u32 = 256;
+/// What window systems know the dialogs by.
+pub const APP_ID: &str = "yubihelper";
+/// How far apart the two copies of a bold text are drawn.
+const BOLD_SHIFT: f32 = 0.5;
+/// The mark in the title bar: as tall as the bar lets it be.
+const MARK_FONT: f32 = 18.0;
 /// Tallest window asked for; a longer text scrolls.
 const MAX_HEIGHT: f32 = 700.0;
 /// How many times a window of the wrong size is asked to change it.
@@ -52,7 +72,8 @@ pub struct View {
     pub kind: Kind,
     /// The first line is the heading; lines with a warning stand out.
     pub body: String,
-    /// The emoji the requesting `ssh` printed in its terminal.
+    /// The emoji the requesting `ssh` printed in its terminal; shown in the
+    /// title bar.
     pub mark: Option<String>,
     /// The language of the buttons; the text comes as it is.
     pub lang: Lang,
@@ -169,8 +190,15 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
             }
             // A row of its own height: a layout left to itself takes all
             // the room there is.
-            let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+            let font = egui::FontId::proportional(BUTTON_FONT);
+            let height =
+                ui.fonts_mut(|fonts| fonts.row_height(&font)) + 2.0 * ui.spacing().button_padding.y;
+            let row = Vec2::new(
+                ui.available_width(),
+                height.max(ui.spacing().interact_size.y),
+            );
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                ui.style_mut().override_font_id = Some(font);
                 if view.kind == Kind::Pin {
                     let submit =
                         ui.add_enabled(state.pin_is_complete(), egui::Button::new(texts.submit));
@@ -207,9 +235,43 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
         ))
         .rect_stroke(window, 0.0, border, egui::StrokeKind::Inside);
     Vec2::new(
-        CONTENT_WIDTH + 2.0 * MARGIN,
+        wanted_width(ui, view),
         title + MARGIN + text.inner.content_size.y + GAP + controls.response.rect.height(),
     )
+}
+
+/// The width of the window that shows every line unbroken, within the
+/// bounds. It is worked out from the text alone, not from the window at
+/// hand, so that the answer is the same whatever that window is.
+fn wanted_width(ui: &egui::Ui, view: &View) -> f32 {
+    let width = |text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let monospace = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut lines = view.body.lines();
+    let heading = lines.next().map_or(0.0, |line| {
+        width(line, egui::FontId::proportional(HEADING_FONT))
+    });
+    let text = lines
+        .map(|line| width(line, monospace.clone()))
+        .fold(heading, f32::max);
+    let mark = view.mark.as_deref().map_or(0.0, |mark| {
+        GAP + ui.spacing().item_spacing.x + width(mark, egui::FontId::proportional(MARK_FONT))
+    });
+    let title = TITLE_PAD
+        + CROSS_INSET
+        + width(&view.title, egui::FontId::proportional(TITLE_FONT))
+        + BOLD_SHIFT
+        + mark
+        + GAP
+        + TITLE_HEIGHT
+        + TITLE_PAD;
+    // A point to spare: a line exactly as wide as its room may still wrap.
+    let content = (text + 1.0).min(CONTENT_WIDTH) + 2.0 * MARGIN;
+    content.max(title).max(MIN_WIDTH).ceil()
 }
 
 /// The title bar. The window has no frame of the window system: what such
@@ -223,14 +285,21 @@ fn title_bar(ui: &mut egui::Ui, view: &View, state: &mut State) -> f32 {
         .frame(
             egui::Frame::NONE
                 .fill(ui.visuals().extreme_bg_color)
-                .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6)),
+                .inner_margin(egui::Margin {
+                    // The title is as far from its edge as the cross, the
+                    // part of the button one sees, is from the other.
+                    left: (TITLE_PAD + CROSS_INSET).round() as i8,
+                    right: TITLE_PAD as i8,
+                    top: TITLE_PAD as i8,
+                    bottom: TITLE_PAD as i8,
+                }),
         )
         .show(ui, |ui| {
             let row = Vec2::new(ui.available_width(), TITLE_HEIGHT);
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                 // Under the button, so that the button gets its clicks.
                 let grip = ui.interact(
-                    ui.max_rect().expand2(Vec2::new(MARGIN, 6.0)),
+                    ui.max_rect().expand2(Vec2::new(MARGIN, TITLE_PAD)),
                     ui.scope_id().with("grip"),
                     egui::Sense::drag(),
                 );
@@ -241,11 +310,33 @@ fn title_bar(ui: &mut egui::Ui, view: &View, state: &mut State) -> f32 {
                     state.outcome = Some(Outcome::Cancelled);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&view.title).strong()).selectable(false));
+                    bold_label(ui, &view.title, TITLE_FONT);
+                    if let Some(mark) = &view.mark {
+                        ui.add_space(GAP);
+                        ui.add(
+                            egui::Label::new(RichText::new(mark).size(MARK_FONT)).selectable(false),
+                        );
+                    }
                 });
             });
         });
     bar.response.rect.height()
+}
+
+/// A line of text in bold. The fonts that come with the program have one
+/// weight, so the text is drawn twice, half a point apart.
+fn bold_label(ui: &mut egui::Ui, text: &str, size: f32) {
+    const SHIFT: f32 = BOLD_SHIFT;
+    let color = ui.visuals().strong_text_color();
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), color);
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + Vec2::new(SHIFT, 0.0), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    ui.painter().galley(rect.min, galley.clone(), color);
+    ui.painter()
+        .galley(rect.min + Vec2::new(SHIFT, 0.0), galley, color);
 }
 
 /// A cross drawn with two lines: it does not depend on what the fonts have.
@@ -256,7 +347,7 @@ fn close_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     if response.hovered() {
         ui.painter().rect_filled(rect, 4.0, visuals.bg_fill);
     }
-    let cross = rect.shrink(TITLE_HEIGHT * 0.3);
+    let cross = rect.shrink(CROSS_INSET);
     let stroke = egui::Stroke::new(1.5, visuals.fg_stroke.color);
     ui.painter()
         .line_segment([cross.left_top(), cross.right_bottom()], stroke);
@@ -266,17 +357,15 @@ fn close_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 fn text_block(ui: &mut egui::Ui, view: &View) {
-    if let Some(mark) = &view.mark {
-        ui.vertical_centered(|ui| ui.label(RichText::new(mark).size(44.0)));
-        ui.add_space(8.0);
-    }
     let mut lines = view.body.lines();
     if let Some(heading) = lines.next() {
-        ui.label(RichText::new(heading).size(18.0).strong());
+        ui.label(RichText::new(heading).size(HEADING_FONT).strong());
+        // As far from what follows as one paragraph is from the next.
+        ui.add_space(PARAGRAPH_GAP);
     }
     for line in lines {
         if line.is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(PARAGRAPH_GAP);
             continue;
         }
         // The facts are laid out in columns with spaces.
@@ -356,13 +445,15 @@ pub fn measure(view: &View, fonts: Option<&egui::FontDefinitions>) -> Vec2 {
         ctx.set_fonts(fonts.clone());
     }
     let mut state = State::default();
-    let mut size = Vec2::ZERO;
-    // Sizes settle on the second pass; one more costs nothing.
-    for _ in 0..3 {
+    let mut size = Vec2::new(CONTENT_WIDTH + 2.0 * MARGIN, MAX_HEIGHT);
+    // The first pass tells the width, and the height is that of the text
+    // laid out in a window of this width. Sizes settle on the second pass
+    // of a layout; one more costs nothing.
+    for _ in 0..4 {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                Vec2::new(CONTENT_WIDTH + 2.0 * MARGIN, MAX_HEIGHT),
+                Vec2::new(size.x, MAX_HEIGHT),
             )),
             ..Default::default()
         };
@@ -427,8 +518,16 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
-            .with_app_id("yubihelper")
+            .with_app_id(APP_ID)
             .with_inner_size(measure(&view, fonts.as_ref()))
+            // Where the window system takes the icon from the window: X11
+            // and macOS. A Wayland desktop finds it by the application id,
+            // through a desktop entry; see `yubihelper desktop-entry`.
+            .with_icon(egui::IconData {
+                rgba: crate::icon::rgba(ICON_SIZE),
+                width: ICON_SIZE,
+                height: ICON_SIZE,
+            })
             .with_resizable(false)
             // The dialog draws its own title bar, see `title_bar`.
             .with_decorations(false)

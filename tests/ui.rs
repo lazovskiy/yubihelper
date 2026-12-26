@@ -208,8 +208,9 @@ fn dialog_takes_only_the_room_its_content_needs() {
         // Much more room than two lines and a row of buttons need.
         let (mut harness, size) = watched(view, [WIDTH, 600.0]);
         harness.run();
-        assert_eq!(size.get().x, WIDTH, "{kind:?}");
-        assert!(size.get().y < 200.0, "{kind:?}: {:?}", size.get());
+        // Narrower too, since the width follows the text.
+        assert!(size.get().x < WIDTH, "{kind:?}: {:?}", size.get());
+        assert!(size.get().y < 220.0, "{kind:?}: {:?}", size.get());
     }
 }
 
@@ -222,7 +223,15 @@ fn own_title_bar_has_the_title_and_only_closes() {
         harness.run();
         let title = harness.get_by_label("yubihelper").rect();
         let close = harness.get_by_label("Закрыть").rect();
-        let text_top = harness.get_by_label("🐢 🍌 🔑").rect().top();
+        // The first line of the text; the mark used to be above it.
+        let heading = match kind {
+            Kind::Touch => TOUCH_BODY,
+            Kind::Pin => PIN_BODY,
+        }
+        .lines()
+        .next()
+        .unwrap();
+        let text_top = harness.get_by_label(heading).rect().top();
         assert!(
             title.bottom() <= text_top && close.bottom() <= text_top,
             "{kind:?}"
@@ -299,7 +308,7 @@ fn size_asked_for_does_not_depend_on_the_window() {
 fn window_of_the_measured_size_shows_everything() {
     for kind in [Kind::Touch, Kind::Pin] {
         let size = measure(&view(kind), None);
-        assert_eq!(size.x, WIDTH, "{kind:?}");
+        assert!(size.x <= WIDTH, "{kind:?}: {size:?}");
         let mut harness = sized(view(kind), size.into());
         harness.run();
         let window = window(size.into());
@@ -497,4 +506,135 @@ fn draw_for_inspection() {
             .save(std::path::Path::new(&dir).join(format!("{name}.png")))
             .expect("saving the picture");
     }
+}
+
+/// The mark is part of the title bar: to the right of the title, above the
+/// text, and no taller than the bar.
+#[test]
+fn mark_is_in_the_title_bar() {
+    for kind in [Kind::Touch, Kind::Pin] {
+        let mut harness = dialog(kind);
+        harness.run();
+        let title = harness.get_by_label("yubihelper").rect();
+        let close = harness.get_by_label("Закрыть").rect();
+        let mark = harness.get_by_label("🐢 🍌 🔑").rect();
+        let heading = match kind {
+            Kind::Touch => TOUCH_BODY,
+            Kind::Pin => PIN_BODY,
+        }
+        .lines()
+        .next()
+        .unwrap();
+        let text_top = harness.get_by_label(heading).rect().top();
+        assert!(title.right() <= mark.left(), "{kind:?}");
+        assert!(mark.right() <= close.left(), "{kind:?}");
+        assert!(mark.bottom() <= text_top, "{kind:?}");
+        assert!(
+            mark.top() >= close.top() && mark.bottom() <= close.bottom(),
+            "{kind:?}: mark {mark:?}, close button {close:?}"
+        );
+    }
+}
+
+/// The close button is as far from the top and the bottom of its bar as from
+/// the right edge of the window.
+#[test]
+fn close_button_has_the_same_space_on_three_sides() {
+    let mut harness = dialog(Kind::Touch);
+    harness.run();
+    let close = harness.get_by_label("Закрыть").rect();
+    let top = close.top() - HARNESS_MARGIN;
+    let right = HARNESS_MARGIN + WIDTH - close.right();
+    assert_eq!(top, right);
+    let heading = TOUCH_BODY.lines().next().unwrap();
+    let text_top = harness.get_by_label(heading).rect().top();
+    // Below the button: the same space, the line under the bar and the
+    // margin above the text.
+    assert!(text_top - close.bottom() >= top);
+}
+
+fn lines(body: &str) -> View {
+    View {
+        title: "YubiKey: коснись ключа".to_string(),
+        kind: Kind::Touch,
+        body: body.to_string(),
+        mark: Some("🐢 🍌 🔑".to_string()),
+        lang: Lang::Ru,
+    }
+}
+
+/// The window is as wide as its longest line: short lines leave no empty
+/// room to their right, and none of them is broken.
+#[test]
+fn window_is_as_wide_as_the_longest_line() {
+    let short = "Кто:  ssh db (pid 41202)";
+    let long = "Куда: root@db.example.com, host key SHA256:abcdefgh есть в known_hosts";
+    let narrow = measure(&lines(&format!("Коснись ключа.\n{short}")), None);
+    let wider = measure(&lines(&format!("Коснись ключа.\n{short}\n{long}")), None);
+    assert!(narrow.x < wider.x, "{narrow:?}, {wider:?}");
+    assert!(wider.x < WIDTH, "{wider:?}");
+
+    let view = lines(&format!("Коснись ключа.\n{short}\n{long}"));
+    let mut harness = sized(view, wider.into());
+    harness.run();
+    let rect = |label: &str| harness.get_by_label(label).rect();
+    // One line each: the long one is not broken in a window of this size.
+    assert_eq!(rect(long).height(), rect(short).height());
+    // And the room to its right is the margin, not more than a few points.
+    let spare = HARNESS_MARGIN + wider.x - rect(long).right();
+    assert!((16.0..=20.0).contains(&spare), "spare room {spare}");
+}
+
+/// A line longer than the widest window does not widen it: it wraps.
+#[test]
+fn window_is_never_wider_than_the_limit() {
+    let short = "Кто:  ssh db (pid 41202)";
+    let endless = format!("Кто:  {}", "очень-длинная-команда ".repeat(12));
+    let view = lines(&format!("Коснись ключа.\n{short}\n{endless}"));
+    let size = measure(&view, None);
+    assert_eq!(size.x, WIDTH);
+    let mut harness = sized(view, size.into());
+    harness.run();
+    let height = |label: &str| harness.get_by_label(label).rect().height();
+    assert!(height(endless.as_str()) > height(short));
+}
+
+/// Even two words get a window wide enough for the title bar and the mark.
+#[test]
+fn narrowest_window_holds_the_title_bar() {
+    let view = lines("Да.");
+    let size = measure(&view, None);
+    let mut harness = sized(view, size.into());
+    harness.run();
+    let title = harness.get_by_label("YubiKey: коснись ключа").rect();
+    let mark = harness.get_by_label("🐢 🍌 🔑").rect();
+    let close = harness.get_by_label("Закрыть").rect();
+    assert!(title.right() <= mark.left() && mark.right() <= close.left());
+    assert!(close.right() <= HARNESS_MARGIN + size.x);
+}
+
+/// The width asked for comes from the text, not from the window at hand.
+#[test]
+fn width_asked_for_does_not_depend_on_the_window() {
+    let asked = |width: f32| {
+        let (mut harness, size) = watched(view(Kind::Touch), [width, 400.0]);
+        harness.run();
+        size.get().x
+    };
+    assert_eq!(asked(500.0), asked(WIDTH));
+}
+
+/// The heading stands as far from the line under it as a paragraph does
+/// from the next one.
+#[test]
+fn heading_is_set_apart_like_a_paragraph() {
+    let view = lines("Коснись ключа.\nНа касание около 14 с.\n\nКто:  ssh db (pid 41202)");
+    let size = measure(&view, None);
+    let mut harness = sized(view, size.into());
+    harness.run();
+    let rect = |label: &str| harness.get_by_label(label).rect();
+    let after_heading = rect("На касание около 14 с.").top() - rect("Коснись ключа.").bottom();
+    let between_paragraphs =
+        rect("Кто:  ssh db (pid 41202)").top() - rect("На касание около 14 с.").bottom();
+    assert_eq!(after_heading, between_paragraphs);
 }
