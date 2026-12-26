@@ -349,6 +349,11 @@ fn background_agent_and_agent_of_a_command_keep_their_memory_closed() {
     wait_until("the agent did not start listening", || {
         UnixStream::connect(place.socket()).is_ok()
     });
+    // The socket is bound before the agent is split off from the command,
+    // so it answers a moment before the agent has closed its memory.
+    wait_until("the agent did not close its memory", || {
+        std::fs::metadata(format!("/proc/{pid}/mem")).is_ok_and(|mem| mem.uid() == 0)
+    });
     check(pid);
     drop(child.stdin.take());
     child.wait().unwrap();
