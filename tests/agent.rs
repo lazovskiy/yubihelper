@@ -13,7 +13,7 @@ use ssh_key::public::KeyData;
 use ssh_key::{PrivateKey, Signature};
 use tempfile::TempDir;
 use tokio::process::Command;
-use yubihelper::agent::{self, Agent, Settings};
+use yubihelper::agent::{self, Agent, Refuse, Settings};
 use yubihelper::i18n::Lang;
 use yubihelper::pin::PinEntry;
 use yubihelper::prompt::Dialog;
@@ -123,6 +123,21 @@ impl Harness {
         touch_wait: Duration,
         behaviour: DialogBehaviour,
     ) -> Self {
+        // What an agent without a configuration file does.
+        let refuse = vec![Refuse::NoDialog];
+        Self::start_with(pin_wait, touch, touch_wait, behaviour, refuse, true).await
+    }
+
+    /// `refuse` is the policy of the agent; without `with_dialog` the user
+    /// has turned the touch dialog off.
+    async fn start_with(
+        pin_wait: Duration,
+        touch: TouchPolicy,
+        touch_wait: Duration,
+        behaviour: DialogBehaviour,
+        refuse: Vec<Refuse>,
+        with_dialog: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
 
@@ -171,7 +186,9 @@ impl Harness {
             .unwrap();
 
         let settings = Settings {
-            dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()]),
+            refuse,
+            dialog: Dialog::new(vec![path("dialog").to_string_lossy().into_owned()])
+                .filter(|_| with_dialog),
             pin: PinEntry::Program(vec![path("pin-dialog").to_string_lossy().into_owned()]),
             touch_delay: Duration::from_millis(100),
             known_hosts: vec![path("known_hosts")],
@@ -397,10 +414,14 @@ async fn client_hanging_up_closes_the_dialog() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dialog_that_fails_to_start_does_not_block_signing() {
-    let harness = Harness::start(
+    // With a policy that does not require the dialog.
+    let harness = Harness::start_with(
+        Duration::ZERO,
         TouchPolicy::Always,
         Duration::from_millis(600),
         DialogBehaviour::Broken,
+        Vec::new(),
+        true,
     )
     .await;
     std::fs::write(
@@ -418,6 +439,71 @@ async fn dialog_that_fails_to_start_does_not_block_signing() {
         2,
         "the dialog is tried once more, then given up"
     );
+}
+
+/// The dialog is what tells the user whose request the key blinks for. By
+/// default a signature that would be made without it is not handed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn required_dialog_that_cannot_be_shown_refuses_the_request() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(600),
+        DialogBehaviour::Broken,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect_err("the request is refused");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "refused without waiting for the key: {:?}",
+        started.elapsed()
+    );
+    assert!(!harness.path("message.sig").exists());
+    assert_eq!(
+        harness.dialogs().len(),
+        2,
+        "the dialog is tried once more before the request is refused"
+    );
+
+    // The key was waiting already and cannot be stopped: it comes to its
+    // end by itself, and the signature it makes goes nowhere.
+    eventually("the key finishes the abandoned operation", || {
+        harness.token.signatures.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+/// `command = []` in the configuration: no dialog is wanted, none is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn dialog_that_is_turned_off_is_not_required() {
+    let harness = Harness::start_with(
+        Duration::ZERO,
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+        vec![Refuse::NoDialog],
+        false,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+    assert!(harness.dialogs().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1227,6 +1313,97 @@ async fn forwarding_host_cannot_pass_itself_off_as_the_destination() {
     assert!(
         text.contains("ВНИМАНИЕ: запрос пришёл через проброшенный агент"),
         "{text}"
+    );
+}
+
+/// A request to sign `data`, which is no login and no SSH signature.
+fn sign_message(harness: &Harness, data: &[u8]) -> Vec<u8> {
+    let mut message = vec![SSH_AGENTC_SIGN_REQUEST];
+    put_string(
+        &mut message,
+        &key_blob(harness.token.key.public_key().key_data()),
+    );
+    put_string(&mut message, data);
+    message.extend_from_slice(&0u32.to_be_bytes());
+    message
+}
+
+async fn harness_refusing(refuse: Vec<Refuse>) -> Harness {
+    Harness::start_with(
+        Duration::ZERO,
+        TouchPolicy::Always,
+        Duration::from_millis(200),
+        DialogBehaviour::Stay,
+        refuse,
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_that_is_no_login_and_no_signature_is_signed_unless_the_policy_refuses_it() {
+    let lenient = harness_refusing(vec![Refuse::NoDialog]).await;
+    let mut client = RawClient::connect(&lenient).await;
+    assert_eq!(
+        client.request(&sign_message(&lenient, b"anything")).await,
+        SSH_AGENT_SIGN_RESPONSE
+    );
+    assert!(only_dialog(&lenient).contains("подпись произвольных данных, 8 байт"));
+
+    let strict = harness_refusing(vec![Refuse::UnknownData]).await;
+    let mut client = RawClient::connect(&strict).await;
+    assert_eq!(
+        client.request(&sign_message(&strict, b"anything")).await,
+        SSH_AGENT_FAILURE
+    );
+    // Refused for what it is: the key was not asked, nothing was shown.
+    assert!(strict.dialogs().is_empty());
+    assert_eq!(strict.token.signatures.load(Ordering::SeqCst), 0);
+    // A login is not that kind of data.
+    let server = trusted_host(&strict, "db.example.com").await;
+    assert_eq!(
+        client.bind(&server, b"session-1", false).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client
+            .sign_login(&strict, b"session-1", Some(&server))
+            .await,
+        SSH_AGENT_SIGN_RESPONSE
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_to_an_undetermined_host_is_refused_when_the_policy_says_so() {
+    let harness = harness_refusing(vec![Refuse::HostMismatch]).await;
+    // As in the test above: a forwarding host announces a session of its
+    // own choosing, and the signed data does not name the server.
+    let jump = trusted_host(&harness, "jump.example.com").await;
+    let mut client = RawClient::connect(&harness).await;
+    assert_eq!(
+        client.bind(&jump, b"session-to-jump", true).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client.bind(&jump, b"session-to-victim", false).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(
+        client
+            .sign_login(&harness, b"session-to-victim", None)
+            .await,
+        SSH_AGENT_FAILURE
+    );
+    assert!(harness.dialogs().is_empty());
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+
+    // A login whose server the signed data names is served on the same
+    // forwarded connection.
+    assert_eq!(
+        client
+            .sign_login(&harness, b"session-to-victim", Some(&jump))
+            .await,
+        SSH_AGENT_SIGN_RESPONSE
     );
 }
 

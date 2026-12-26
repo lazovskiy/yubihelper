@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, Request, Response, SignRequest};
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
 use ssh_key::public::KeyData;
@@ -55,7 +56,24 @@ const DEFAULT_TOUCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// A refusal that comes sooner than this is not a touch timeout.
 const SHORTEST_TOUCH_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// A request the agent refuses instead of only saying what is wrong with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Refuse {
+    /// The touch dialog is configured and could not be shown: the key
+    /// would blink with nothing on screen that says for whom.
+    NoDialog,
+    /// The data is neither an SSH login nor an SSH signature.
+    UnknownData,
+    /// A login whose server cannot be determined: the session the client
+    /// announced is not the one it signs, or a forwarded agent relays a
+    /// request that does not name the server in the signed data.
+    HostMismatch,
+}
+
 pub struct Settings {
+    /// What is refused, see [`Refuse`].
+    pub refuse: Vec<Refuse>,
     /// `None` disables the dialog.
     pub dialog: Option<Dialog>,
     /// How the PIN is asked for.
@@ -123,6 +141,8 @@ enum Refusal {
     Certificate,
     #[error("cancelled: {0}")]
     Cancelled(&'static str),
+    #[error("refused by the policy: {0}")]
+    Policy(&'static str),
     #[error(transparent)]
     Token(#[from] TokenError),
     #[error("internal error: {0}")]
@@ -344,6 +364,11 @@ impl Agent {
         let text = prompt::render(&details);
         log::info!("signature requested: {}", prompt::summary(&details));
         log::debug!("the dialog of that request:\n{}", text.body);
+        // Before the device is reserved: a request that is refused for
+        // what it is does not make the key blink.
+        if let Some(reason) = self.refused(&details.target) {
+            return Err(Refusal::Policy(reason));
+        }
 
         let reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
@@ -365,7 +390,11 @@ impl Agent {
             spawn_blocking(move || token.sign(&key, &request.data, request.flags, &mut attending))
         };
 
-        let mut dialog = TouchDialog::new(self.settings.dialog.as_ref(), &text);
+        let mut dialog = TouchDialog::new(
+            self.settings.dialog.as_ref(),
+            &text,
+            self.settings.refuse.contains(&Refuse::NoDialog),
+        );
         let mut touch_started: Option<Instant> = None;
         let reason = loop {
             tokio::select! {
@@ -379,7 +408,10 @@ impl Agent {
                     touch_started = Some(Instant::now());
                     dialog.key_waits(info.touch, self.settings.touch_delay);
                 }
-                () = dialog.dismissed() => break "dismissed in the dialog",
+                end = dialog.ended() => break match end {
+                    DialogEnd::Dismissed => "dismissed in the dialog",
+                    DialogEnd::NotShown => "the touch dialog could not be shown",
+                },
                 _ = cancel.cancelled() => break "the client went away",
             }
         };
@@ -388,6 +420,21 @@ impl Agent {
         dialog.close().await;
         self.leave_to_finish(job, reservation, touch_started);
         Err(Refusal::Cancelled(reason))
+    }
+
+    /// Why the policy refuses a request for `target`, if it does.
+    fn refused(&self, target: &Target) -> Option<&'static str> {
+        let refuses = |what| self.settings.refuse.contains(&what);
+        match target {
+            Target::Other { .. } if refuses(Refuse::UnknownData) => {
+                Some("the data is neither a login nor an SSH signature")
+            }
+            Target::Login {
+                host: Host::Mismatch,
+                ..
+            } if refuses(Refuse::HostMismatch) => Some("the server of the login is not determined"),
+            _ => None,
+        }
     }
 
     /// Lets an abandoned signature come to its end by itself.
@@ -598,6 +645,14 @@ fn note_touch_timeout(
     }
 }
 
+/// How a touch dialog came to its end while the key was still waiting.
+enum DialogEnd {
+    /// The user closed it: the request is cancelled.
+    Dismissed,
+    /// It is required and could not be shown.
+    NotShown,
+}
+
 /// The touch dialog of one request: when it is due, the process that shows
 /// it, and how many times it was started.
 ///
@@ -608,6 +663,8 @@ struct TouchDialog<'a> {
     /// `None` when the user wants no dialog.
     command: Option<&'a Dialog>,
     text: &'a prompt::Text,
+    /// A dialog that cannot be shown ends the request, see [`Refuse::NoDialog`].
+    required: bool,
     show_at: Option<tokio::time::Instant>,
     /// The dialog process and when it was started.
     shown: Option<(Child, Instant)>,
@@ -615,10 +672,11 @@ struct TouchDialog<'a> {
 }
 
 impl<'a> TouchDialog<'a> {
-    fn new(command: Option<&'a Dialog>, text: &'a prompt::Text) -> Self {
+    fn new(command: Option<&'a Dialog>, text: &'a prompt::Text, required: bool) -> Self {
         Self {
             command,
             text,
+            required,
             show_at: None,
             shown: None,
             attempts: 0,
@@ -636,30 +694,40 @@ impl<'a> TouchDialog<'a> {
         };
     }
 
-    /// Returns when the user has dismissed the dialog. Until then it shows
-    /// the dialog when it is due, and once more if it fails at once.
+    /// Returns when the dialog is over before the key has answered: the
+    /// user dismissed it, or it is required and cannot be shown. Until then
+    /// it shows the dialog when it is due, and once more if it fails at
+    /// once.
     ///
     /// The caller may drop this future at any time and call again: what was
     /// reached is kept in `self`, and each wait is one that can be resumed.
-    async fn dismissed(&mut self) {
+    async fn ended(&mut self) -> DialogEnd {
         loop {
             if let Some((child, since)) = &mut self.shown {
                 let status = child.wait().await;
                 let shown_for = since.elapsed();
                 self.shown = None;
                 match status {
-                    Ok(status) if status.success() || shown_for >= DIALOG_STARTUP => return,
+                    Ok(status) if status.success() || shown_for >= DIALOG_STARTUP => {
+                        return DialogEnd::Dismissed;
+                    }
                     // Either the dialog could not start, or a stray key press
                     // closed it the moment it appeared. One more try tells
-                    // the two apart; the touch is what guards the key anyway.
+                    // the two apart.
                     Ok(status) if self.attempts < DIALOG_ATTEMPTS => {
                         log::warn!("touch dialog exited at once ({status}), showing it again");
                         self.show_at = Some(tokio::time::Instant::now());
                     }
-                    Ok(status) => log::warn!(
-                        "touch dialog failed at startup ({status}), continuing without it"
-                    ),
-                    Err(e) => log::warn!("touch dialog was lost, continuing without it: {e}"),
+                    Ok(status) => {
+                        if self.not_shown(&format!("it failed at startup ({status})")) {
+                            return DialogEnd::NotShown;
+                        }
+                    }
+                    Err(e) => {
+                        if self.not_shown(&format!("it was lost: {e}")) {
+                            return DialogEnd::NotShown;
+                        }
+                    }
                 }
             } else if let Some(due) = self.show_at {
                 tokio::time::sleep_until(due).await;
@@ -669,7 +737,9 @@ impl<'a> TouchDialog<'a> {
                     match command.spawn(self.text) {
                         Ok(child) => self.shown = Some((child, Instant::now())),
                         Err(e) => {
-                            log::warn!("touch dialog did not start, continuing without it: {e}")
+                            if self.not_shown(&format!("it did not start: {e}")) {
+                                return DialogEnd::NotShown;
+                            }
                         }
                     }
                 }
@@ -678,6 +748,21 @@ impl<'a> TouchDialog<'a> {
                 std::future::pending::<()>().await;
             }
         }
+    }
+
+    /// Logs that the dialog is not on screen and tells whether that ends
+    /// the request.
+    fn not_shown(&self, why: &str) -> bool {
+        if self.required {
+            log::warn!(
+                "the touch dialog could not be shown, the request is refused: {why}. \
+                 To sign without the dialog, leave \"no-dialog\" out of `refuse` \
+                 under [policy] in the configuration"
+            );
+        } else {
+            log::warn!("the touch dialog could not be shown, continuing without it: {why}");
+        }
+        self.required
     }
 
     /// Takes the dialog off the screen, if it is there.

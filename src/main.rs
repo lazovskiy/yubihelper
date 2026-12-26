@@ -254,6 +254,7 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     // The language of the terminal the agent is started from.
     let lang = Lang::from_env();
     let settings = Settings {
+        refuse: config.policy.refuse.clone(),
         dialog: Dialog::new(config.dialog.command.clone()),
         pin: match config.dialog.pin {
             PinDialog::Builtin => PinEntry::builtin(),

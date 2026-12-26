@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::Deserialize;
 
+use crate::agent::Refuse;
 use crate::pin::PinLife;
 use crate::platform;
 
@@ -24,6 +25,25 @@ pub struct Config {
     pub pin_cache_ttl: Option<PinLife>,
     pub dialog: DialogConfig,
     pub hosts: HostsConfig,
+    pub policy: PolicyConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Requests that are refused rather than signed with a warning in the
+    /// dialog: "no-dialog", "unknown-data", "host-mismatch".
+    pub refuse: Vec<Refuse>,
+}
+
+impl Default for PolicyConfig {
+    /// The dialog is what this agent is for: by default a signature that
+    /// would be made without it is not made.
+    fn default() -> Self {
+        Self {
+            refuse: vec![Refuse::NoDialog],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -193,6 +213,27 @@ mod tests {
         assert_eq!(ttl("pin_cache_ttl = 0").unwrap(), Some(Duration::ZERO));
         assert!(ttl("pin_cache_ttl = \"soon\"").is_err());
         assert!(ttl("pin_cache_ttl = -1").is_err());
+    }
+
+    #[test]
+    fn dialog_is_required_unless_the_policy_says_otherwise() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.policy.refuse, [Refuse::NoDialog]);
+
+        let config: Config = toml::from_str("[policy]\nrefuse = []\n").unwrap();
+        assert!(config.policy.refuse.is_empty());
+
+        let config: Config = toml::from_str(
+            "[policy]\nrefuse = [\"no-dialog\", \"unknown-data\", \"host-mismatch\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.policy.refuse,
+            [Refuse::NoDialog, Refuse::UnknownData, Refuse::HostMismatch]
+        );
+
+        assert!(toml::from_str::<Config>("[policy]\nrefuse = [\"everything\"]\n").is_err());
+        assert!(toml::from_str::<Config>("[policy]\nallow = []\n").is_err());
     }
 
     #[test]

@@ -62,6 +62,41 @@ in askpass and then a touch, twice for a login through a jump host.
 Read the dialog before touching. If the key blinks and there is no dialog, do
 not touch it: something is using the key behind the agent's back.
 
+## Security model
+
+What the agent sees to, whatever asks it:
+
+- The private key stays on the YubiKey. The PIN goes only to the device
+  whose serial number it was typed for, in one PC/SC transaction with the
+  signature, and the card is reset after it.
+- Only processes of the agent's own user, and root, can talk to it. The
+  kernel is asked who connected; the mode of the socket file is not relied on.
+- A signature for a request that was given up, with "Cancel" or by the
+  client going away, is thrown away even if the key is touched afterwards.
+- A signature for which the touch dialog was due and could not be shown is
+  not handed out, unless the [policy](#configuration) is changed.
+- What the client sends, command lines and user names included, cannot add
+  lines to the dialog or push its text off the screen.
+
+What it does not see to:
+
+- **Whether a signature needs a touch is the key's own policy, not the
+  agent's.** A key generated with touch policy `never` signs for any process
+  of yours without a touch and without a dialog, as it would with any agent;
+  the agent says so in its log when it finds such a key. With `cached` the
+  key signs without a touch for 15 seconds after one. To offer only the keys
+  you mean to, list their slots in `slots`.
+- **The dialog informs, it does not authorise.** Another program of yours can
+  draw a window over it or one that looks like it. "Who" is what the
+  operating system says about the asking process, and a process chooses its
+  own command line. "Where" is as good as your `known_hosts`.
+- **The PIN is in the agent's memory** while it is remembered, and that
+  memory can be swapped out. Other processes of yours cannot read it on
+  Linux; root can.
+- Malware that already runs as you can ask for signatures at the moment you
+  expect a dialog. [Marks](#marks-which-ssh-is-the-dialog-for) make that
+  harder, not impossible.
+
 ## Download
 
 Every push to `main` is built by GitHub Actions; a tag `v*` publishes the
@@ -236,7 +271,7 @@ a native speaker.
 ```toml
 socket = "~/.yubihelper/agent.sock"
 serial = 12345678        # which YubiKey, when several are connected
-slots = ["9a"]           # default: every slot that has a certificate
+slots = ["9a"]           # the keys to offer; default: every slot that has a certificate
 pin_cache_ttl = "8h"     # since the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
 
 [dialog]
@@ -249,7 +284,22 @@ touch_delay_ms = 250     # for keys with the "cached" touch policy
 [hosts]
 known_hosts = ["~/.ssh/known_hosts"]
 resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
+
+[policy]
+# Requests that are refused, not signed with a warning in the dialog.
+refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch"
 ```
+
+What `refuse` can list:
+
+| Value | The request is refused when |
+|---|---|
+| `no-dialog` | the touch dialog was due and could not be shown. The key may have started to blink by then; do not touch it. On by default. |
+| `unknown-data` | the data to sign is neither an SSH login nor a signature of `ssh-keygen -Y sign`. |
+| `host-mismatch` | the server of a login cannot be determined: the client announced one session and signs another, or a forwarded agent relays a login that does not name the server in the signed data (an old `ssh` on the host in the middle does that). |
+
+`refuse = []` lets everything through to the key, with the warning in the
+dialog as the only notice.
 
 A program named in `dialog.command` is started when the key begins to wait
 for a touch and is killed when the wait is over. It must stay alive while it
@@ -257,7 +307,10 @@ shows the dialog and exit by itself only when the user dismisses it: that is
 taken as "cancel". `{title}` and `{text}` in its arguments are replaced; the
 same values are in the environment as `YKH_TITLE` and `YKH_TEXT`, with the
 mark in `YKH_MARK` and the language of the text in `YKH_LANG`. If the program
-cannot be started, the signature goes on without a dialog and the log says so.
+cannot be started, or fails as it starts twice in a row, the request is
+refused and the log says why; without `no-dialog` in `refuse` the signature
+goes on without a dialog instead. An empty `command` is not a dialog that
+failed: no dialog is wanted, and none is required.
 
 ## Cancelling a touch wait
 

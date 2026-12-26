@@ -397,6 +397,14 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
             key.algorithm(),
             key.fingerprint(HashAlg::Sha256),
         );
+        if touch == TouchPolicy::Never {
+            log::warn!(
+                "PIV slot {}: the key needs no touch, so its signatures are made without \
+                 a dialog and without anyone being asked. List the slots to offer in \
+                 `slots` of the configuration to leave it out",
+                slot_name(slot),
+            );
+        }
         keys.push(SlotKey {
             slot,
             algorithm,
