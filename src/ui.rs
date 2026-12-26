@@ -57,10 +57,20 @@ pub struct View {
     pub lang: Lang,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Outcome {
     Cancelled,
     Pin(Zeroizing<String>),
+}
+
+/// Without the PIN, wherever an outcome gets printed.
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "Cancelled",
+            Self::Pin(_) => "Pin(..)",
+        })
+    }
 }
 
 pub struct State {

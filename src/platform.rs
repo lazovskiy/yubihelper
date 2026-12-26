@@ -53,6 +53,31 @@ pub fn protect_memory() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Time on a clock that keeps running while the machine sleeps, counted
+/// from a moment that does not change while the system is up.
+///
+/// `std::time::Instant` stands still during a suspend: a laptop with its
+/// lid closed overnight would be a few minutes older in the morning.
+pub fn time_through_sleep() -> std::time::Duration {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    // On macOS this clock goes on while the system is asleep.
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is to a valid `timespec` that outlives the call.
+    if unsafe { libc::clock_gettime(CLOCK, &mut now) } != 0 {
+        // No such clock: the one that stops during sleep is still a clock.
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        return START.get_or_init(std::time::Instant::now).elapsed();
+    }
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
 /// Where the system keeps its colour emoji font, most likely place first.
 pub fn color_emoji_fonts() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]

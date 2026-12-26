@@ -48,8 +48,11 @@ in askpass and then a touch, twice for a login through a jump host.
   one PC/SC transaction that ends with a card reset: no other program can use
   the key between the two, and the verified PIN does not stay behind. The PIN
   is only sent to the device whose serial number it was entered for.
-- The PIN stays in the agent's memory for `pin_cache_ttl` and is wiped
-  afterwards. The process allows no core files and, on Linux, cannot be traced
+- The PIN stays in the agent's memory for `pin_cache_ttl`, eight hours
+  unless set otherwise, and is wiped when that time is over, whether or not
+  anything asks for it. The time is counted from when the PIN was typed and
+  goes on while the machine sleeps: after a night with the lid closed the PIN
+  is gone. The process allows no core files and, on Linux, cannot be traced
   or have its memory read by other processes of the same user. Its memory is
   not locked against swapping.
 - A request ends in one of three ways: the key is touched, the dialog is
@@ -137,7 +140,7 @@ background and prints the shell commands that set `SSH_AUTH_SOCK` and
 | `-D` | Stay in the foreground. |
 | `-d` | Stay in the foreground and log in detail. |
 | `-k` | Stop the agent named by `$SSH_AGENT_PID` and print the commands that unset the variables: `eval $(yubihelper agent -k)`. |
-| `-t LIFE` | How long the PIN stays in memory: seconds, or `8h`, `1h30m`. The keys themselves never leave the agent's list, so this is what a lifetime means here. |
+| `-t LIFE` | How long the PIN stays in memory: seconds, `8h`, `1h30m`, or `forever`. Default: eight hours. The keys themselves never leave the agent's list, so this is what a lifetime means here. |
 | `COMMAND [ARG...]` | Run the command with the agent in its environment; the agent stops when the command ends. |
 
 Starting it again while it runs starts nothing: the command prints the
@@ -173,6 +176,8 @@ Host *
 same path to use them with this agent. `ssh-add -D` makes the agent forget the
 PIN and read the slots again; do that after changing keys or the PIN with
 another tool. A remembered PIN that is no longer right costs one PIN retry.
+A PIN typed for a signature that is still waiting for the touch at that
+moment is not remembered either.
 
 ## Marks: which `ssh` is the dialog for
 
@@ -232,7 +237,7 @@ a native speaker.
 socket = "~/.yubihelper/agent.sock"
 serial = 12345678        # which YubiKey, when several are connected
 slots = ["9a"]           # default: every slot that has a certificate
-pin_cache_ttl = 3600     # seconds since the PIN was typed; absent: until exit or `ssh-add -D`; 0: ask every time
+pin_cache_ttl = "8h"     # since the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
 
 [dialog]
 # The touch dialog. Default: the built-in one. Another program can be named

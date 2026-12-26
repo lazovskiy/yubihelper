@@ -582,3 +582,10 @@ fn file_at_the_socket_path_is_refused_and_kept() {
         );
     }
 }
+
+#[test]
+fn pin_can_be_kept_forever_on_request() {
+    let place = Place::new();
+    let output = place.agent(&["-t", "forever", "true"]).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}

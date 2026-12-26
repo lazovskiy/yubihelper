@@ -91,6 +91,11 @@ fn pin(text: &str) -> Option<Outcome> {
 }
 
 #[test]
+fn outcome_of_the_pin_dialog_does_not_show_the_pin_when_printed() {
+    assert!(!format!("{:?}", pin("123456")).contains("123456"));
+}
+
+#[test]
 fn touch_dialog_is_cancelled_by_its_button() {
     let mut harness = dialog(Kind::Touch);
     assert_eq!(harness.state().outcome, None);

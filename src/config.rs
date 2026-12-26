@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::Deserialize;
 
+use crate::pin::PinLife;
 use crate::platform;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -17,9 +18,10 @@ pub struct Config {
     pub serial: Option<u32>,
     /// PIV slots to offer, as hex numbers such as "9a". Default: every slot with a certificate.
     pub slots: Option<Vec<String>>,
-    /// Seconds the PIN stays in memory. Absent: until the agent exits or
-    /// `ssh-add -D`. Zero: ask every time.
-    pub pin_cache_ttl: Option<u64>,
+    /// How long the PIN stays in memory: seconds, a span such as "8h", or
+    /// "forever" for until the agent exits or `ssh-add -D`. Absent: eight
+    /// hours. Zero: ask every time.
+    pub pin_cache_ttl: Option<PinLife>,
     pub dialog: DialogConfig,
     pub hosts: HostsConfig,
 }
@@ -95,8 +97,9 @@ impl Config {
             .map_or_else(platform::default_socket_path, expand_home)
     }
 
+    /// As [`crate::pin::PinCache::new`] takes it: `None` is "forever".
     pub fn pin_cache_ttl(&self) -> Option<Duration> {
-        self.pin_cache_ttl.map(Duration::from_secs)
+        self.pin_cache_ttl.unwrap_or(PinLife::DEFAULT).ttl()
     }
 
     pub fn known_hosts(&self) -> Vec<PathBuf> {
@@ -125,7 +128,7 @@ mod tests {
         assert_eq!(config.dialog.touch_delay_ms, 250);
         assert!(!config.dialog.command.is_empty());
         assert!(config.hosts.resolve_with_ssh);
-        assert_eq!(config.pin_cache_ttl(), None);
+        assert_eq!(config.pin_cache_ttl(), Some(Duration::from_secs(8 * 3600)));
     }
 
     #[test]
@@ -173,6 +176,23 @@ mod tests {
             config.known_hosts()[1],
             PathBuf::from("/etc/ssh/ssh_known_hosts")
         );
+    }
+
+    #[test]
+    fn life_of_the_pin_is_seconds_a_span_or_forever() {
+        let ttl = |text: &str| toml::from_str::<Config>(text).map(|config| config.pin_cache_ttl());
+        assert_eq!(
+            ttl("pin_cache_ttl = 3600").unwrap(),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            ttl("pin_cache_ttl = \"1h30m\"").unwrap(),
+            Some(Duration::from_secs(5400))
+        );
+        assert_eq!(ttl("pin_cache_ttl = \"forever\"").unwrap(), None);
+        assert_eq!(ttl("pin_cache_ttl = 0").unwrap(), Some(Duration::ZERO));
+        assert!(ttl("pin_cache_ttl = \"soon\"").is_err());
+        assert!(ttl("pin_cache_ttl = -1").is_err());
     }
 
     #[test]

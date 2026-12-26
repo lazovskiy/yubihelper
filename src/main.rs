@@ -15,7 +15,7 @@ use yubihelper::agent::{self, Agent, Settings};
 use yubihelper::config::{Config, PinDialog};
 use yubihelper::daemon::{self, Fork, Shell};
 use yubihelper::i18n::Lang;
-use yubihelper::pin::{self, PinCache, PinEntry};
+use yubihelper::pin::{self, PinCache, PinEntry, PinLife};
 use yubihelper::platform;
 use yubihelper::probe;
 use yubihelper::prompt::{self, Dialog};
@@ -82,10 +82,11 @@ struct AgentOptions {
     /// Stop the agent named by $SSH_AGENT_PID.
     #[arg(short = 'k', conflicts_with_all = ["foreground", "debug", "command"])]
     kill: bool,
-    /// How long the PIN stays in memory: seconds, or a span such as 8h or
-    /// 1h30m. Overrides `pin_cache_ttl` of the configuration file.
-    #[arg(short = 't', value_name = "LIFE", value_parser = daemon::parse_life)]
-    life: Option<Duration>,
+    /// How long the PIN stays in memory: seconds, a span such as 8h or
+    /// 1h30m, or `forever`. Overrides `pin_cache_ttl` of the configuration
+    /// file.
+    #[arg(short = 't', value_name = "LIFE", value_parser = PinLife::parse)]
+    life: Option<PinLife>,
     /// Accepted for compatibility with `ssh-agent`; has no effect.
     #[arg(short = 'E', value_name = "HASH", hide = true)]
     fingerprint_hash: Option<String>,
@@ -143,11 +144,15 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-fn token(config: &Config, life: Option<Duration>) -> anyhow::Result<PivToken> {
+fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {
+    let ttl = match life {
+        Some(life) => life.ttl(),
+        None => config.pin_cache_ttl(),
+    };
     Ok(PivToken::new(
         config.serial,
         config.slots.as_deref(),
-        PinCache::new(life.or(config.pin_cache_ttl())),
+        PinCache::new(ttl),
     )?)
 }
 

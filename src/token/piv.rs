@@ -225,6 +225,9 @@ impl PivToken {
         );
         let mut error: Option<String> = None;
         for _ in 0..MAX_PIN_PROMPTS {
+            // A PIN typed now is not to be remembered if the user tells
+            // the agent to forget the PIN before the key has answered.
+            let typed_in = self.pins.epoch();
             let pin = match needs_pin {
                 true => Some(match self.pins.get(device) {
                     Some(pin) => (pin, true),
@@ -252,7 +255,7 @@ impl PivToken {
             if let (true, Some((pin, false))) = (outcome.pin_accepted, &pin) {
                 // Only a typed PIN starts the clock, so that the time to
                 // live counts from when the user entered it.
-                self.pins.store(device, pin);
+                self.pins.store_from(typed_in, device, pin);
             }
             match outcome.result {
                 Ok(raw) => return encoding::ssh_signature(key, flags, &raw),
