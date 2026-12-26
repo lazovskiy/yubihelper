@@ -76,24 +76,68 @@ jobs:
           path: dist-bin/
           if-no-files-found: error
 
+  macos:
+    name: Test and build on macOS
+    runs-on: macos-15
+    env:
+      # The oldest macOS that runs on Apple silicon.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      # PC/SC is a system framework here: nothing to link in.
+      - name: Build for both architectures
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Join into a universal binary
+        run: |
+          mkdir dist-bin
+          lipo -create -output dist-bin/yubihelper-universal-macos \
+            target/aarch64-apple-darwin/release/yubihelper \
+            target/x86_64-apple-darwin/release/yubihelper
+          cd dist-bin
+          lipo -info yubihelper-universal-macos
+          otool -L yubihelper-universal-macos
+          ./yubihelper-universal-macos --version
+          shasum -a 256 yubihelper-universal-macos | tee yubihelper-universal-macos.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yubihelper-universal-macos
+          path: dist-bin/
+          if-no-files-found: error
+
   release:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build]
+    needs: [test, build, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: yubihelper-x86_64-linux
+          pattern: yubihelper-*
           path: dist-bin
+          merge-multiple: true
 
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          chmod +x dist-bin/yubihelper-x86_64-linux
           gh release create "$TAG" dist-bin/* \
             --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
