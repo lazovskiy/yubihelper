@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::daemon;
 use crate::i18n::Lang;
+use crate::locked;
 use crate::platform;
 use crate::prompt::Text;
 use crate::token::TokenError;
@@ -248,7 +249,7 @@ impl PinCache {
     }
 
     fn held(&self) -> MutexGuard<'_, Held> {
-        self.held.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.held)
     }
 
     /// The remembered PIN of `device`, if there is one and it has not expired.
@@ -304,7 +305,7 @@ impl PinCache {
         let held = self.held.clone();
         let watch = move || {
             loop {
-                let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+                let mut held = locked(&held);
                 let left = match &held.entry {
                     Some(entry) if entry.serial == serial => {
                         let age = platform::time_through_sleep().saturating_sub(entry.stored);

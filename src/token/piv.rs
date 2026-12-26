@@ -17,6 +17,7 @@ use yubikey::{PinPolicy, Serial, TouchPolicy as PivTouchPolicy, YubiKey};
 use super::card::{self, CardError};
 use super::encoding::{self, rsa_modulus_len};
 use super::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use crate::locked;
 use crate::pin::PinCache;
 
 /// Wrong PIN entries tolerated per request before giving up.
@@ -110,7 +111,7 @@ impl PivToken {
     }
 
     fn inventory(&self) -> MutexGuard<'_, Option<Inventory>> {
-        self.inventory.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.inventory)
     }
 
     /// Returns the keys of the connected device, reading the slots only when
@@ -132,7 +133,7 @@ impl PivToken {
 
     /// Slot keys of the connected device, for diagnostics.
     pub fn slot_keys(&self) -> Result<Vec<SlotKey>, TokenError> {
-        let _device = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let _device = locked(&self.device);
         let mut yubikey = self.open()?;
         let keys = self.refresh(&mut yubikey);
         release(yubikey, false);
@@ -152,7 +153,7 @@ impl Token for PivToken {
                 match known {
                     Some(keys) => keys,
                     None => {
-                        let _device = self.device.lock().unwrap_or_else(|e| e.into_inner());
+                        let _device = locked(&self.device);
                         self.read_keys()
                     }
                 }
@@ -180,7 +181,7 @@ impl Token for PivToken {
         flags: u32,
         attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError> {
-        let _device = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let _device = locked(&self.device);
         let result = self.sign_locked(key, data, flags, attendant);
         if matches!(result, Err(TokenError::Device(_) | TokenError::UnknownKey)) {
             // The slots may have changed under us (a key regenerated with

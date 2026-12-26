@@ -7,15 +7,34 @@
 pub mod agent;
 pub mod config;
 pub mod daemon;
-pub mod hostcert;
-pub mod hosts;
 pub mod i18n;
-pub mod peer;
 pub mod pin;
 pub mod platform;
 pub mod probe;
 pub mod prompt;
-pub mod request;
 pub mod tags;
 pub mod token;
 pub mod ui;
+
+// Parts of the agent that neither the program nor its tests reach into.
+mod hostcert;
+mod hosts;
+mod peer;
+mod request;
+
+use std::sync::{Mutex, MutexGuard};
+
+/// Locks a mutex whether or not a thread panicked while it held the lock.
+///
+/// A panic while one request is served must not end the agent, which is why
+/// the release build unwinds instead of aborting. For the same reason it
+/// must not leave behind a lock that can never be taken again. Going on
+/// with a poisoned lock is sound for what is guarded this way: a change to
+/// it is one assignment, made after the work that can fail, or the removal
+/// of entries that are each complete. There is no state in between for a
+/// panic to leave behind.
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

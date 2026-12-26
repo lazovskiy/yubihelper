@@ -4,12 +4,11 @@
 //! token, shows the touch dialog and then waits for whichever comes first:
 //! the signature, the user dismissing the dialog, or the client hanging up.
 
-use std::collections::VecDeque;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -20,13 +19,14 @@ use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, Signature};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
-use tokio::sync::{Mutex, mpsc};
-use tokio::task::spawn_blocking;
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
 
 use crate::hosts::{ClientTarget, HostKeys, HostMatch};
 use crate::i18n::Lang;
+use crate::locked;
 use crate::peer::{self, Process};
 use crate::pin::{Pin, PinEntry};
 use crate::platform;
@@ -72,8 +72,10 @@ pub struct Settings {
 pub struct Agent {
     token: Arc<dyn Token>,
     settings: Settings,
-    /// Serialises signatures: there is one device and one dialog at a time.
-    device: Arc<Mutex<()>>,
+    /// Held by the request whose signature is being made, from before the
+    /// PIN is asked for until the key has answered: there is one dialog at
+    /// a time. Access to the device itself is the token's to guard.
+    signing: Arc<Mutex<()>>,
     /// How long the key waits for a touch, in milliseconds. The key does not
     /// tell; this starts as the documented value and is replaced by what is
     /// observed when a request runs into the timeout.
@@ -84,7 +86,8 @@ pub struct Agent {
 
 /// The agent's side of a signature in progress, on the token's thread.
 struct Attending {
-    abandoned: Arc<AtomicBool>,
+    /// Cancelled once nobody waits for the signature any more.
+    abandoned: CancellationToken,
     /// Tells the request's task that the key is about to wait for a touch.
     touch_tx: mpsc::UnboundedSender<()>,
     pin: PinEntry,
@@ -93,7 +96,7 @@ struct Attending {
 
 impl Attendant for Attending {
     fn proceed(&mut self, stage: Stage) -> bool {
-        let proceed = !self.abandoned.load(Ordering::SeqCst);
+        let proceed = !self.abandoned.is_cancelled();
         if proceed && stage == Stage::Touch {
             let _ = self.touch_tx.send(());
         }
@@ -103,7 +106,7 @@ impl Attendant for Attending {
     fn pin(&mut self, request: &str, error: Option<&str>) -> Result<Pin, TokenError> {
         let text = prompt::render_pin(&self.details, request, error);
         let abandoned = &self.abandoned;
-        self.pin.ask(&text, &|| abandoned.load(Ordering::SeqCst))
+        self.pin.ask(&text, &|| abandoned.is_cancelled())
     }
 }
 
@@ -131,7 +134,7 @@ impl Agent {
         Arc::new(Self {
             token,
             settings,
-            device: Arc::new(Mutex::new(())),
+            signing: Arc::new(Mutex::new(())),
             touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
             marks: Arc::default(),
         })
@@ -177,12 +180,13 @@ impl Agent {
         let mut codec = LengthDelimitedCodec::new();
         codec.set_max_frame_length(MAX_MESSAGE_LEN);
         let mut frames = Framed::new(stream, codec);
-        // Messages that arrived while a signature was pending.
-        let mut backlog = VecDeque::new();
+        // The message that arrived while a signature was pending. One at
+        // most: reading stops there until the signature is answered.
+        let mut read_ahead = None;
         let mut hung_up = false;
 
         loop {
-            let frame = match backlog.pop_front() {
+            let frame = match read_ahead.take() {
                 Some(frame) => frame,
                 None => match frames.next().await {
                     Some(Ok(frame)) => frame,
@@ -194,14 +198,14 @@ impl Agent {
                     let cancel = CancellationToken::new();
                     let work = self.sign(&session, request, cancel.clone());
                     tokio::pin!(work);
-                    let mut watching = backlog.is_empty();
+                    let mut watching = true;
                     loop {
                         tokio::select! {
                             response = &mut work => break response,
                             next = frames.next(), if watching => {
                                 watching = false;
                                 match next {
-                                    Some(Ok(frame)) => backlog.push_back(frame),
+                                    Some(Ok(frame)) => read_ahead = Some(frame),
                                     _ => {
                                         hung_up = true;
                                         cancel.cancel();
@@ -277,11 +281,9 @@ impl Agent {
         let issued = spawn_blocking(move || {
             let owner = peer::invoker(helper)
                 .ok_or_else(|| io::Error::other("the asking process is gone"))?;
-            marks.lock().unwrap_or_else(|e| e.into_inner()).issue(
-                owner,
-                tags::system_random,
-                |process| peer::identify(process.pid) == Some(process),
-            )
+            locked(&marks).issue(owner, tags::system_random, |process| {
+                peer::identify(process.pid) == Some(process)
+            })
         })
         .await;
         match issued {
@@ -344,11 +346,13 @@ impl Agent {
         log::debug!("the dialog of that request:\n{}", text.body);
 
         let reservation = tokio::select! {
-            guard = self.device.clone().lock_owned() => guard,
+            guard = self.signing.clone().lock_owned() => guard,
             _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
         };
 
-        let abandoned = Arc::new(AtomicBool::new(false));
+        // Cancelled when the request is given up for any reason: with the
+        // client gone, which `cancel` says, or by the user in the dialog.
+        let abandoned = cancel.child_token();
         let (touch_tx, mut touch_rx) = mpsc::unbounded_channel();
         let mut job = {
             let token = self.token.clone();
@@ -361,70 +365,45 @@ impl Agent {
             spawn_blocking(move || token.sign(&key, &request.data, request.flags, &mut attending))
         };
 
-        let mut waiting_for_touch = false;
+        let mut dialog = TouchDialog::new(self.settings.dialog.as_ref(), &text);
         let mut touch_started: Option<Instant> = None;
-        let mut show_at: Option<tokio::time::Instant> = None;
-        let mut dialog: Option<(Child, Instant)> = None;
-        let mut dialog_attempts = 0;
         let reason = loop {
             tokio::select! {
                 result = &mut job => {
-                    close(&mut dialog).await;
+                    dialog.close().await;
                     let result = result.map_err(|e| Refusal::Internal(e.to_string()))?;
                     note_touch_timeout(&self.touch_timeout_ms, touch_started, &result);
                     return result.map_err(Refusal::Token);
                 }
-                Some(()) = touch_rx.recv(), if !waiting_for_touch => {
-                    waiting_for_touch = true;
+                Some(()) = touch_rx.recv(), if touch_started.is_none() => {
                     touch_started = Some(Instant::now());
-                    let now = tokio::time::Instant::now();
-                    show_at = match info.touch {
-                        TouchPolicy::Never => None,
-                        TouchPolicy::Always => Some(now),
-                        TouchPolicy::Unknown => Some(now + self.settings.touch_delay),
-                    };
+                    dialog.key_waits(info.touch, self.settings.touch_delay);
                 }
-                _ = sleep_until(show_at), if show_at.is_some() => {
-                    show_at = None;
-                    dialog_attempts += 1;
-                    if let Some(command) = &self.settings.dialog {
-                        match command.spawn(&text) {
-                            Ok(child) => dialog = Some((child, Instant::now())),
-                            Err(e) => log::warn!("touch dialog did not start, continuing without it: {e}"),
-                        }
-                    }
-                }
-                status = wait(&mut dialog), if dialog.is_some() => {
-                    let shown_for = dialog.take().map(|(_, since)| since.elapsed());
-                    match status {
-                        Ok(status) if status.success() || shown_for >= Some(DIALOG_STARTUP) => {
-                            break "dismissed in the dialog";
-                        }
-                        // Either the dialog could not start, or a stray key press
-                        // closed it the moment it appeared. One more try tells
-                        // the two apart; the touch is what guards the key anyway.
-                        Ok(status) if dialog_attempts < DIALOG_ATTEMPTS => {
-                            log::warn!("touch dialog exited at once ({status}), showing it again");
-                            show_at = Some(tokio::time::Instant::now());
-                        }
-                        Ok(status) => log::warn!(
-                            "touch dialog failed at startup ({status}), continuing without it"
-                        ),
-                        Err(e) => log::warn!("touch dialog was lost, continuing without it: {e}"),
-                    }
-                }
+                () = dialog.dismissed() => break "dismissed in the dialog",
                 _ = cancel.cancelled() => break "the client went away",
             }
         };
 
-        abandoned.store(true, Ordering::SeqCst);
-        close(&mut dialog).await;
+        abandoned.cancel();
+        dialog.close().await;
+        self.leave_to_finish(job, reservation, touch_started);
+        Err(Refusal::Cancelled(reason))
+    }
+
+    /// Lets an abandoned signature come to its end by itself.
+    ///
+    /// Nothing can interrupt a key that is waiting for a touch (see
+    /// "Cancelling a touch wait" in README.md). The device stays reserved
+    /// until the operation returns on its own, and whatever it returns goes
+    /// nowhere.
+    fn leave_to_finish(
+        &self,
+        job: JoinHandle<Result<Signature, TokenError>>,
+        reservation: OwnedMutexGuard<()>,
+        touch_started: Option<Instant>,
+    ) {
         let touch_timeout_ms = self.touch_timeout_ms.clone();
         tokio::spawn(async move {
-            // Nothing can interrupt a key that is waiting for a touch (see
-            // "Cancelling a touch wait" in README.md). The device stays
-            // reserved until the abandoned operation returns on its own,
-            // and whatever it returns goes nowhere.
             if let Ok(result) = job.await {
                 note_touch_timeout(&touch_timeout_ms, touch_started, &result);
                 if result.is_ok() {
@@ -435,7 +414,6 @@ impl Agent {
             }
             drop(reservation);
         });
-        Err(Refusal::Cancelled(reason))
     }
 
     async fn describe(&self, session: &Session, key: &KeyInfo, data: &[u8]) -> Details {
@@ -445,11 +423,7 @@ impl Agent {
                 .unwrap_or_default(),
             None => (Vec::new(), None),
         };
-        let mark = self
-            .marks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .of(client);
+        let mark = locked(&self.marks).of(client);
         let target = match request::purpose(data) {
             Purpose::UserAuth {
                 user,
@@ -624,23 +598,93 @@ fn note_touch_timeout(
     }
 }
 
-async fn sleep_until(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
+/// The touch dialog of one request: when it is due, the process that shows
+/// it, and how many times it was started.
+///
+/// At any moment the dialog is in one of three states: due at `show_at`,
+/// on screen as `shown`, or neither, which is before the key waits and after
+/// the dialog was given up.
+struct TouchDialog<'a> {
+    /// `None` when the user wants no dialog.
+    command: Option<&'a Dialog>,
+    text: &'a prompt::Text,
+    show_at: Option<tokio::time::Instant>,
+    /// The dialog process and when it was started.
+    shown: Option<(Child, Instant)>,
+    attempts: u32,
 }
 
-async fn wait(dialog: &mut Option<(Child, Instant)>) -> io::Result<std::process::ExitStatus> {
-    match dialog {
-        Some((child, _)) => child.wait().await,
-        None => std::future::pending().await,
+impl<'a> TouchDialog<'a> {
+    fn new(command: Option<&'a Dialog>, text: &'a prompt::Text) -> Self {
+        Self {
+            command,
+            text,
+            show_at: None,
+            shown: None,
+            attempts: 0,
+        }
     }
-}
 
-async fn close(dialog: &mut Option<(Child, Instant)>) {
-    if let Some((mut child, _)) = dialog.take() {
-        let _ = child.kill().await;
+    /// The key has begun to wait for a touch, or may have: `delay` is how
+    /// long a key that does not say which is given to answer without one.
+    fn key_waits(&mut self, policy: TouchPolicy, delay: Duration) {
+        let now = tokio::time::Instant::now();
+        self.show_at = match policy {
+            TouchPolicy::Never => None,
+            TouchPolicy::Always => Some(now),
+            TouchPolicy::Unknown => Some(now + delay),
+        };
+    }
+
+    /// Returns when the user has dismissed the dialog. Until then it shows
+    /// the dialog when it is due, and once more if it fails at once.
+    ///
+    /// The caller may drop this future at any time and call again: what was
+    /// reached is kept in `self`, and each wait is one that can be resumed.
+    async fn dismissed(&mut self) {
+        loop {
+            if let Some((child, since)) = &mut self.shown {
+                let status = child.wait().await;
+                let shown_for = since.elapsed();
+                self.shown = None;
+                match status {
+                    Ok(status) if status.success() || shown_for >= DIALOG_STARTUP => return,
+                    // Either the dialog could not start, or a stray key press
+                    // closed it the moment it appeared. One more try tells
+                    // the two apart; the touch is what guards the key anyway.
+                    Ok(status) if self.attempts < DIALOG_ATTEMPTS => {
+                        log::warn!("touch dialog exited at once ({status}), showing it again");
+                        self.show_at = Some(tokio::time::Instant::now());
+                    }
+                    Ok(status) => log::warn!(
+                        "touch dialog failed at startup ({status}), continuing without it"
+                    ),
+                    Err(e) => log::warn!("touch dialog was lost, continuing without it: {e}"),
+                }
+            } else if let Some(due) = self.show_at {
+                tokio::time::sleep_until(due).await;
+                self.show_at = None;
+                self.attempts += 1;
+                if let Some(command) = self.command {
+                    match command.spawn(self.text) {
+                        Ok(child) => self.shown = Some((child, Instant::now())),
+                        Err(e) => {
+                            log::warn!("touch dialog did not start, continuing without it: {e}")
+                        }
+                    }
+                }
+            } else {
+                // Nothing to show and nothing on screen to be dismissed.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Takes the dialog off the screen, if it is there.
+    async fn close(&mut self) {
+        if let Some((mut child, _)) = self.shown.take() {
+            let _ = child.kill().await;
+        }
     }
 }
 

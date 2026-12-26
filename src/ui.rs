@@ -11,6 +11,7 @@ use eframe::egui::{self, Align, Event, Key, Layout, RichText, Vec2, ViewportComm
 use zeroize::Zeroizing;
 
 use crate::i18n::Lang;
+use crate::locked;
 use crate::platform;
 
 /// Width of the dialog content; longer lines wrap. The longest of the usual
@@ -411,7 +412,7 @@ impl eframe::App for App {
             self.state.outcome.get_or_insert(Outcome::Cancelled);
         }
         if let Some(outcome) = self.state.outcome.take() {
-            *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            *locked(&self.result) = Some(outcome);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         // Nothing else moves by itself; this is for noticing a lost parent.
@@ -453,6 +454,6 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
     )
     .map_err(|e| e.to_string())?;
     // A window closed in any other way is a cancellation.
-    let outcome = result.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let outcome = locked(&result).take();
     Ok(outcome.unwrap_or(Outcome::Cancelled))
 }

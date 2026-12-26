@@ -99,17 +99,17 @@ impl HostKeys {
     /// without principals is good for every host of its authority and
     /// gives an empty list.
     pub fn certified(&self, authority: &KeyData, principals: &[String]) -> Option<Vec<String>> {
-        let lines: Vec<&Entry> = self
-            .authorities
-            .iter()
-            .filter(|line| &line.key == authority)
-            .collect();
-        if lines.is_empty() {
+        if !self.is_authority(authority) {
             return None;
         }
+        let covered = |name: &String| {
+            self.authorities
+                .iter()
+                .any(|line| &line.key == authority && covers(&line.patterns, name))
+        };
         let names: Vec<String> = principals
             .iter()
-            .filter(|name| lines.iter().any(|line| covers(&line.patterns, name)))
+            .filter(|name| covered(name))
             .cloned()
             .collect();
         (principals.is_empty() || !names.is_empty()).then_some(names)
