@@ -12,6 +12,7 @@ use ssh_key::PublicKey;
 use tokio::signal::unix::{SignalKind, signal};
 
 use yubihelper::agent::{self, Agent, Settings};
+use yubihelper::askpass;
 use yubihelper::config::{Config, PinDialog};
 use yubihelper::daemon::{self, Fork, Shell};
 use yubihelper::i18n::Lang;
@@ -22,6 +23,7 @@ use yubihelper::prompt::{self, Dialog};
 use yubihelper::tags;
 use yubihelper::token::piv::{PivToken, slot_name};
 use yubihelper::ui;
+use yubihelper::upstream::Upstream;
 
 /// SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking.
 #[derive(Debug, Parser)]
@@ -108,9 +110,18 @@ struct AgentOptions {
 enum DialogKind {
     Touch,
     Pin,
+    /// Asks to allow the use of a key: OK or Cancel.
+    Confirm,
 }
 
 fn main() -> anyhow::Result<()> {
+    // `SSH_ASKPASS` names a program and gives it no options: the name the
+    // program is run under is what tells it to be one.
+    let mut arguments = std::env::args_os();
+    let name = arguments.next().map(PathBuf::from);
+    if name.as_deref().and_then(Path::file_name) == Some(askpass::PROGRAM.as_ref()) {
+        std::process::exit(ask_for_an_agent(arguments.next()));
+    }
     let cli = Cli::parse();
     let debug = matches!(&cli.command, Command::Agent(options) if options.debug);
     env_logger::Builder::new()
@@ -240,27 +251,70 @@ fn print_keys(config: &Config) -> anyhow::Result<()> {
 /// Shows the dialog described by the environment and returns the exit status
 /// that tells the agent how it ended.
 fn show_dialog(kind: DialogKind) -> i32 {
-    const FAILED: i32 = 3;
     let text = |name: &str| std::env::var(name).unwrap_or_default();
-    let mark = Some(text("YKH_MARK")).filter(|mark| !mark.is_empty());
-    let view = ui::View {
+    let dialog = prompt::Text {
         title: text("YKH_TITLE"),
-        kind: match kind {
-            DialogKind::Touch => ui::Kind::Touch,
-            DialogKind::Pin => ui::Kind::Pin,
-        },
-        // The mark is drawn large on its own; its line in the text is for
-        // dialogs that cannot do that.
-        body: prompt::Text::without_mark_line(
-            &text("YKH_TEXT"),
-            mark.as_deref().unwrap_or_default(),
-        ),
-        mark,
+        body: text("YKH_TEXT"),
+        mark: Some(text("YKH_MARK")).filter(|mark| !mark.is_empty()),
         // The language of the text when the agent names it; a dialog started
         // by hand goes by its own environment.
         lang: Lang::from_locale(&text("YKH_LANG")).unwrap_or_else(Lang::from_env),
     };
-    match ui::run(&text("YKH_TITLE"), view) {
+    run_dialog(kind, dialog, ui::State::default())
+}
+
+/// Asks the user what another agent asks through its askpass, which this
+/// program is when it is run as `yubihelper-askpass`. The exit status is
+/// the answer as OpenSSH reads it: zero is a yes, or a secret printed.
+fn ask_for_an_agent(prompt: Option<OsString>) -> i32 {
+    let prompt = prompt.unwrap_or_default();
+    let hint = std::env::var("SSH_ASKPASS_PROMPT").ok();
+    let kind = askpass::Kind::from_hint(hint.as_deref());
+    // Only where a secret is typed: the agent of this program tells who
+    // asks it for the dialog of a request by the program that process runs,
+    // and a protected process does not let its own user see that. A
+    // process that cannot be protected still has a question to ask.
+    if kind == askpass::Kind::Secret {
+        let _ = platform::protect_memory();
+    }
+    // The agent of this program is where its configuration puts it. A
+    // configuration that cannot be read leaves the place it has by default.
+    let socket = Config::load(None)
+        .map(|config| config.socket_path())
+        .unwrap_or_else(|_| platform::default_socket_path());
+    let dialog = askpass::dialog(&prompt.to_string_lossy(), kind, &socket, Lang::from_env());
+    let (kind, state) = match kind {
+        askpass::Kind::Confirm => (DialogKind::Confirm, ui::State::default()),
+        // Something to read: leaving it is all there is to do.
+        askpass::Kind::Notice => (DialogKind::Touch, ui::State::default()),
+        askpass::Kind::Secret => (DialogKind::Pin, ui::State::secret()),
+    };
+    run_dialog(kind, dialog, state)
+}
+
+/// Shows a dialog and returns the exit status that tells how it ended.
+fn run_dialog(kind: DialogKind, dialog: prompt::Text, state: ui::State) -> i32 {
+    const FAILED: i32 = 3;
+    let view = ui::View {
+        title: dialog.title.clone(),
+        kind: match kind {
+            DialogKind::Touch => ui::Kind::Touch,
+            DialogKind::Pin => ui::Kind::Pin,
+            DialogKind::Confirm => ui::Kind::Confirm,
+        },
+        // The mark is drawn large on its own; its line in the text is for
+        // dialogs that cannot do that.
+        body: prompt::Text::without_mark_line(
+            &dialog.body,
+            dialog.mark.as_deref().unwrap_or_default(),
+        ),
+        mark: dialog.mark,
+        lang: dialog.lang,
+    };
+    match ui::run(&dialog.title, view, state) {
+        // The only way to this status: a dialog that failed, was killed or
+        // was closed does not end with it.
+        Ok(ui::Outcome::Allowed) => 0,
         Ok(ui::Outcome::Pin(pin)) => {
             // Straight to the pipe: nothing keeps a copy in a buffer.
             let written = std::io::stdout()
@@ -273,7 +327,7 @@ fn show_dialog(kind: DialogKind) -> i32 {
         // For the touch dialog leaving is all there is to say.
         Ok(ui::Outcome::Cancelled) => match kind {
             DialogKind::Touch => 0,
-            DialogKind::Pin => pin::EXIT_CANCELLED,
+            DialogKind::Pin | DialogKind::Confirm => pin::EXIT_CANCELLED,
         },
         Err(e) => {
             eprintln!("yubihelper: the dialog could not be shown: {e}");
@@ -329,9 +383,24 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         resolve_with_ssh: config.hosts.resolve_with_ssh,
         lang,
     };
-    let agent = Agent::new(
+    // The agent this one takes the place of: what the variable says before
+    // the start commands change it, then where desktops put theirs.
+    let mut other_agents: Vec<PathBuf> = std::env::var_os("SSH_AUTH_SOCK")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    other_agents.extend(platform::well_known_agent_sockets());
+    let upstream = Upstream {
+        source: config.upstream_source(),
+        confirm: config.upstream.confirm,
+        own_socket: Some(path.clone()),
+        fallbacks: other_agents,
+        dialog: Dialog::new(platform::builtin_dialog("confirm")),
+    };
+    let agent = Agent::with_upstream(
         Arc::new(token(config, options.life)?.with_language(lang)),
         settings,
+        upstream,
     );
     // Starting twice gives the same agent: a shell profile can start it
     // without asking whether another shell already has. A foreground agent

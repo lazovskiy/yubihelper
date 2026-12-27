@@ -1,8 +1,8 @@
 //! The built-in dialogs: one small window, drawn by this program itself.
 //!
-//! The agent runs them as `yubihelper dialog touch|pin`, a process of its
-//! own: closing the dialog is killing that process, and whatever goes wrong
-//! in the graphics stack stays out of the agent.
+//! The agent runs them as `yubihelper dialog touch|pin|confirm`, a process of
+//! its own: closing the dialog is killing that process, and whatever goes
+//! wrong in the graphics stack stays out of the agent.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,20 +48,31 @@ const MAX_HEIGHT: f32 = 700.0;
 /// How many times a window of the wrong size is asked to change it.
 const MAX_RESIZE_REQUESTS: u32 = 20;
 const CARET_BLINK: Duration = Duration::from_millis(500);
+/// How long a dialog that asks a question is on screen before it takes a
+/// yes, in seconds. The dialog comes up by itself, in the middle of whatever
+/// the user is doing: a key or a click that was on its way to another
+/// window must not answer it.
+const ANSWER_DELAY: f64 = 0.5;
 
 /// Length of a PIV PIN in bytes. A PIN outside these bounds is not sent: the
 /// card would count it as a wrong attempt.
 pub const PIN_MIN: usize = 6;
 pub const PIN_MAX: usize = 8;
+/// The longest secret that is not a PIN, in bytes: a passphrase.
+pub const SECRET_MAX: usize = 1024;
 
 const PIN_DOT: &str = "●";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Waits to be closed: by the cancel button or by whoever started it.
+    /// Shows its text and waits to be closed, by the cancel button or by
+    /// whoever started it.
     Touch,
     /// Asks for the PIN.
     Pin,
+    /// Asks to allow something: besides being closed it can be answered
+    /// with a yes, see [`Outcome::Allowed`].
+    Confirm,
 }
 
 /// What the dialog shows.
@@ -82,6 +93,8 @@ pub struct View {
 #[derive(PartialEq, Eq)]
 pub enum Outcome {
     Cancelled,
+    /// The question of the dialog was answered with a yes.
+    Allowed,
     Pin(Zeroizing<String>),
 }
 
@@ -90,6 +103,7 @@ impl std::fmt::Debug for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cancelled => "Cancelled",
+            Self::Allowed => "Allowed",
             Self::Pin(_) => "Pin(..)",
         })
     }
@@ -97,6 +111,14 @@ impl std::fmt::Debug for Outcome {
 
 pub struct State {
     pin: Zeroizing<String>,
+    /// When the dialog was drawn for the first time, on the clock of the
+    /// window.
+    shown_at: Option<f64>,
+    /// Enter was down before the dialog would take it for an answer, and
+    /// has not been let go since.
+    enter_held: bool,
+    /// The shortest and the longest of what may be typed, in bytes.
+    length: (usize, usize),
     pub outcome: Option<Outcome>,
 }
 
@@ -106,14 +128,41 @@ impl Default for State {
             // Room for the longest PIN, so that typing never moves the
             // characters to a new buffer and leaves a copy behind.
             pin: Zeroizing::new(String::with_capacity(PIN_MAX)),
+            shown_at: None,
+            enter_held: false,
+            length: (PIN_MIN, PIN_MAX),
             outcome: None,
         }
     }
 }
 
 impl State {
+    /// The state of a dialog that takes a secret that is not the PIN of a
+    /// YubiKey: a passphrase, the PIN of another device. Anything that is
+    /// not empty will do, and the dialog says nothing of its length.
+    pub fn secret() -> Self {
+        Self {
+            // As with the PIN: room for the longest, no copies while typing.
+            pin: Zeroizing::new(String::with_capacity(SECRET_MAX)),
+            length: (1, SECRET_MAX),
+            ..Self::default()
+        }
+    }
+
+    /// Whether what is typed is the PIN of a YubiKey.
+    fn takes_pin(&self) -> bool {
+        self.length == (PIN_MIN, PIN_MAX)
+    }
+
+    /// How long the dialog still has to be on screen before it takes a yes.
+    /// Zero: it takes one now.
+    fn answer_wait(&mut self, now: f64) -> f64 {
+        let shown_at = *self.shown_at.get_or_insert(now);
+        (ANSWER_DELAY - (now - shown_at)).max(0.0)
+    }
+
     fn pin_is_complete(&self) -> bool {
-        (PIN_MIN..=PIN_MAX).contains(&self.pin.len())
+        (self.length.0..=self.length.1).contains(&self.pin.len())
     }
 
     fn submit(&mut self) {
@@ -127,14 +176,15 @@ impl State {
 
     fn type_text(&mut self, text: &str) {
         for c in text.chars().filter(|c| !c.is_control()) {
-            if self.pin.len() + c.len_utf8() <= PIN_MAX {
+            if self.pin.len() + c.len_utf8() <= self.length.1 {
                 self.pin.push(c);
             }
         }
     }
 
     /// The keyboard works on the dialog as a whole: there is one field.
-    fn keys(&mut self, kind: Kind, events: &[Event]) {
+    /// `answerable` tells whether a yes is taken yet.
+    fn keys(&mut self, kind: Kind, events: &[Event], answerable: bool) {
         for event in events {
             match event {
                 Event::Key {
@@ -142,6 +192,20 @@ impl State {
                     pressed: true,
                     ..
                 } => self.outcome = Some(Outcome::Cancelled),
+                // Enter that is held down since before the dialog came up
+                // keeps arriving, and nothing tells it from a new press:
+                // one that came too early counts for nothing until the key
+                // is let go.
+                Event::Key {
+                    key: Key::Enter,
+                    pressed,
+                    ..
+                } if kind == Kind::Confirm => match (*pressed, answerable) {
+                    (true, true) if !self.enter_held => self.outcome = Some(Outcome::Allowed),
+                    (true, true) => {}
+                    (true, false) => self.enter_held = true,
+                    (false, _) => self.enter_held = false,
+                },
                 _ if kind != Kind::Pin => {}
                 Event::Text(text) | Event::Paste(text) => self.type_text(text),
                 Event::Key {
@@ -168,7 +232,14 @@ impl State {
 /// The controls are pinned to the bottom and the text scrolls above them:
 /// whatever size the window ends up with, the buttons are in it.
 pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
-    ui.input(|input| state.keys(view.kind, &input.events));
+    let answer_wait = state.answer_wait(ui.input(|input| input.time));
+    let answerable = answer_wait == 0.0;
+    if view.kind == Kind::Confirm && !answerable {
+        // Nothing else would draw the button as usable once the time is up.
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(answer_wait));
+    }
+    ui.input(|input| state.keys(view.kind, &input.events, answerable));
 
     let window = ui.max_rect();
     let texts = view.lang.texts();
@@ -185,7 +256,11 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
         }))
         .show(ui, |ui| {
             if view.kind == Kind::Pin {
-                pin_field(ui, state, texts.pin_hint);
+                let hint = match state.takes_pin() {
+                    true => texts.pin_hint,
+                    false => "",
+                };
+                pin_field(ui, state, hint);
                 ui.add_space(GAP);
             }
             // A row of its own height: a layout left to itself takes all
@@ -204,6 +279,11 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                         ui.add_enabled(state.pin_is_complete(), egui::Button::new(texts.submit));
                     if submit.clicked() {
                         state.submit();
+                    }
+                } else if view.kind == Kind::Confirm {
+                    let allow = ui.add_enabled(answerable, egui::Button::new(texts.submit));
+                    if allow.clicked() {
+                        state.outcome = Some(Outcome::Allowed);
                     }
                 }
                 if ui.button(texts.cancel).clicked() {
@@ -256,7 +336,10 @@ fn wanted_width(ui: &egui::Ui, view: &View) -> f32 {
         width(line, egui::FontId::proportional(HEADING_FONT))
     });
     let text = lines
-        .map(|line| width(line, monospace.clone()))
+        .map(|line| match is_alert(line) {
+            true => width(line, egui::FontId::proportional(HEADING_FONT)),
+            false => width(line, monospace.clone()),
+        })
         .fold(heading, f32::max);
     let mark = view.mark.as_deref().map_or(0.0, |mark| {
         GAP + ui.spacing().item_spacing.x + width(mark, egui::FontId::proportional(MARK_FONT))
@@ -356,6 +439,15 @@ fn close_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     response.on_hover_text(label)
 }
 
+/// A line that says something is wrong with the request as a whole, not
+/// with one of its facts. The text may be in another language than the
+/// buttons, so the word of every language is looked for.
+fn is_alert(line: &str) -> bool {
+    Lang::ALL
+        .iter()
+        .any(|lang| line.starts_with(lang.texts().alert))
+}
+
 fn text_block(ui: &mut egui::Ui, view: &View) {
     let mut lines = view.body.lines();
     if let Some(heading) = lines.next() {
@@ -366,6 +458,13 @@ fn text_block(ui: &mut egui::Ui, view: &View) {
     for line in lines {
         if line.is_empty() {
             ui.add_space(PARAGRAPH_GAP);
+            continue;
+        }
+        if is_alert(line) {
+            // As large as the heading and in the colour of an error: this
+            // is what must not be read past.
+            let color = ui.visuals().error_fg_color;
+            ui.label(RichText::new(line).size(HEADING_FONT).color(color));
             continue;
         }
         // The facts are laid out in columns with spaces.
@@ -511,8 +610,10 @@ impl eframe::App for App {
     }
 }
 
-/// Shows the dialog and returns when it is closed.
-pub fn run(title: &str, view: View) -> Result<Outcome, String> {
+/// Shows the dialog and returns when it is closed. `state` is
+/// [`State::default`], or [`State::secret`] for a dialog that takes a
+/// secret other than the PIN of a YubiKey.
+pub fn run(title: &str, view: View, state: State) -> Result<Outcome, String> {
     let result = Arc::new(Mutex::new(None));
     let fonts = fonts();
     let options = eframe::NativeOptions {
@@ -536,7 +637,7 @@ pub fn run(title: &str, view: View) -> Result<Outcome, String> {
     };
     let app = App {
         view,
-        state: State::default(),
+        state,
         parent: std::os::unix::process::parent_id(),
         resize_requests: 0,
         result: result.clone(),

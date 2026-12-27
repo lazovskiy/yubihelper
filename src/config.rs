@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::agent::Refuse;
 use crate::pin::PinLife;
 use crate::platform;
+use crate::upstream::{Confirm, Source};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -26,6 +27,30 @@ pub struct Config {
     pub dialog: DialogConfig,
     pub hosts: HostsConfig,
     pub policy: PolicyConfig,
+    pub upstream: UpstreamConfig,
+}
+
+/// The agent that has the keys that are not on the YubiKey.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamConfig {
+    /// Its socket. "auto": the agent the client would have used, found by
+    /// what the client was started with. "none": no such agent, only the
+    /// keys of the YubiKey are offered.
+    pub socket: String,
+    /// When the use of its keys is to be allowed in a dialog: "always",
+    /// "forwarded" (for requests that came through a forwarded agent), or
+    /// "never".
+    pub confirm: Confirm,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            socket: "auto".to_owned(),
+            confirm: Confirm::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -120,6 +145,15 @@ impl Config {
     /// As [`crate::pin::PinCache::new`] takes it: `None` is "forever".
     pub fn pin_cache_ttl(&self) -> Option<Duration> {
         self.pin_cache_ttl.unwrap_or(PinLife::DEFAULT).ttl()
+    }
+
+    /// Where the keys that are not on the YubiKey come from.
+    pub fn upstream_source(&self) -> Source {
+        match self.upstream.socket.as_str() {
+            "auto" => Source::Auto,
+            "none" => Source::Off,
+            path => Source::Socket(expand_home(Path::new(path))),
+        }
     }
 
     pub fn known_hosts(&self) -> Vec<PathBuf> {
@@ -234,6 +268,30 @@ mod tests {
 
         assert!(toml::from_str::<Config>("[policy]\nrefuse = [\"everything\"]\n").is_err());
         assert!(toml::from_str::<Config>("[policy]\nallow = []\n").is_err());
+    }
+
+    #[test]
+    fn other_agent_is_found_by_itself_and_asked_about_always_unless_configured() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.upstream_source(), Source::Auto);
+        assert_eq!(config.upstream.confirm, Confirm::Always);
+
+        let config: Config =
+            toml::from_str("[upstream]\nsocket = \"none\"\nconfirm = \"never\"\n").unwrap();
+        assert_eq!(config.upstream_source(), Source::Off);
+        assert_eq!(config.upstream.confirm, Confirm::Never);
+
+        let config: Config =
+            toml::from_str("[upstream]\nsocket = \"~/.ssh/agent.sock\"\nconfirm = \"forwarded\"\n")
+                .unwrap();
+        assert_eq!(
+            config.upstream_source(),
+            Source::Socket(platform::home_dir().join(".ssh/agent.sock"))
+        );
+        assert_eq!(config.upstream.confirm, Confirm::Forwarded);
+
+        assert!(toml::from_str::<Config>("[upstream]\nconfirm = \"sometimes\"\n").is_err());
+        assert!(toml::from_str::<Config>("[upstream]\nsockets = []\n").is_err());
     }
 
     #[test]

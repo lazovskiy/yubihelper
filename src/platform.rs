@@ -11,6 +11,43 @@ pub fn default_socket_path() -> PathBuf {
     home_dir().join(".yubihelper/agent.sock")
 }
 
+/// Where the agents that desktops start for a session listen, the most
+/// likely place first. Not every path here exists.
+pub fn well_known_agent_sockets() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        // gcr and gnome-keyring of GNOME, the user unit of OpenSSH.
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|runtime| runtime.is_absolute())
+            .map(|runtime| {
+                ["gcr/ssh", "keyring/ssh", "openssh_agent"]
+                    .iter()
+                    .map(|name| runtime.join(name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The agent of the login session listens on a path that is made up
+        // at every login; `launchd` knows it.
+        std::process::Command::new("launchctl")
+            .args(["getenv", "SSH_AUTH_SOCK"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .filter(|path| !path.is_empty())
+            .map(|path| vec![PathBuf::from(path)])
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }

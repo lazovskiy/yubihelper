@@ -3,8 +3,12 @@
 //! Every signature that needs a touch is announced by a dialog that names the
 //! requesting process and the destination. Touching the key is the approval;
 //! the dialog only informs and offers a cancel button.
+//!
+//! Keys that are not on the YubiKey stay with the agent that has them: this
+//! one lists them after its own and passes the requests on.
 
 pub mod agent;
+pub mod askpass;
 pub mod config;
 pub mod daemon;
 pub mod i18n;
@@ -16,12 +20,14 @@ pub mod prompt;
 pub mod tags;
 pub mod token;
 pub mod ui;
+pub mod upstream;
 
 // Parts of the agent that neither the program nor its tests reach into.
 mod hostcert;
 mod hosts;
 mod peer;
 mod request;
+mod wire;
 
 use std::sync::{Mutex, MutexGuard};
 

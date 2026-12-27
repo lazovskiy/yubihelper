@@ -35,6 +35,7 @@ fn view(kind: Kind) -> View {
         body: match kind {
             Kind::Touch => TOUCH_BODY,
             Kind::Pin => PIN_BODY,
+            Kind::Confirm => QUESTION_BODY,
         }
         .to_string(),
         mark: Some("🐢 🍌 🔑".to_string()),
@@ -218,7 +219,7 @@ fn dialog_takes_only_the_room_its_content_needs() {
 /// press but the cross, which is one more way to cancel.
 #[test]
 fn own_title_bar_has_the_title_and_only_closes() {
-    for kind in [Kind::Touch, Kind::Pin] {
+    for kind in [Kind::Touch, Kind::Pin, Kind::Confirm] {
         let mut harness = dialog(kind);
         harness.run();
         let title = harness.get_by_label("yubihelper").rect();
@@ -227,6 +228,7 @@ fn own_title_bar_has_the_title_and_only_closes() {
         let heading = match kind {
             Kind::Touch => TOUCH_BODY,
             Kind::Pin => PIN_BODY,
+            Kind::Confirm => QUESTION_BODY,
         }
         .lines()
         .next()
@@ -243,7 +245,7 @@ fn own_title_bar_has_the_title_and_only_closes() {
             // The cross and «Отмена».
             Kind::Touch => 2,
             // And «OK».
-            Kind::Pin => 3,
+            Kind::Pin | Kind::Confirm => 3,
         };
         assert_eq!(buttons, expected, "{kind:?}");
         harness.get_by_label("Закрыть").click();
@@ -328,7 +330,7 @@ fn window_of_the_measured_size_shows_everything() {
             .get_by_label("Ключ: YubiKey #12345678 PIV 9a (SHA256:def)")
             .rect();
         let first_control = match kind {
-            Kind::Touch => "Отмена",
+            Kind::Touch | Kind::Confirm => "Отмена",
             Kind::Pin => "PIN: от 6 до 8 символов",
         };
         let gap = harness.get_by_label(first_control).rect().top() - text.bottom();
@@ -512,7 +514,7 @@ fn draw_for_inspection() {
 /// text, and no taller than the bar.
 #[test]
 fn mark_is_in_the_title_bar() {
-    for kind in [Kind::Touch, Kind::Pin] {
+    for kind in [Kind::Touch, Kind::Pin, Kind::Confirm] {
         let mut harness = dialog(kind);
         harness.run();
         let title = harness.get_by_label("yubihelper").rect();
@@ -521,6 +523,7 @@ fn mark_is_in_the_title_bar() {
         let heading = match kind {
             Kind::Touch => TOUCH_BODY,
             Kind::Pin => PIN_BODY,
+            Kind::Confirm => QUESTION_BODY,
         }
         .lines()
         .next()
@@ -637,4 +640,310 @@ fn heading_is_set_apart_like_a_paragraph() {
     let between_paragraphs =
         rect("Кто:  ssh db (pid 41202)").top() - rect("На касание около 14 с.").bottom();
     assert_eq!(after_heading, between_paragraphs);
+}
+
+const QUESTION_BODY: &str = "Разрешить использовать ключ work laptop?\n\
+    ОПАСНО: агент этого ключа не спрашивал yubihelper\n\
+    \n\
+    Метка: 🐢 🍌 🔑\n\
+    Кто:  ssh db (pid 41202)\n\
+    Куда: root@db.example.com\n\
+    Ключ: work laptop (SHA256:def)";
+
+fn question_view() -> View {
+    view(Kind::Confirm)
+}
+
+/// A dialog that asks to allow something. Every frame moves its clock on by
+/// `step` seconds.
+fn question(step: f32) -> Harness<'static, State> {
+    let view = question_view();
+    Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(step)
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::default(),
+        )
+}
+
+/// A question that has been on screen for a second: well past the half
+/// second in which it takes no yes.
+fn question_on_screen() -> Harness<'static, State> {
+    let mut harness = question(0.25);
+    harness.run_steps(4);
+    harness
+}
+
+#[test]
+fn question_is_answered_with_a_yes_by_its_ok_button() {
+    let mut harness = question_on_screen();
+    assert_eq!(harness.state().outcome, None);
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+#[test]
+fn question_is_answered_with_a_yes_by_enter() {
+    let mut harness = question_on_screen();
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+#[test]
+fn question_is_refused_by_cancel_by_escape_and_by_closing() {
+    for label in ["Отмена", "Закрыть"] {
+        let mut harness = question_on_screen();
+        harness.get_by_label(label).click();
+        harness.run();
+        assert_eq!(harness.state().outcome, Some(Outcome::Cancelled), "{label}");
+    }
+    let mut harness = question_on_screen();
+    press(&mut harness, Key::Escape);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn nothing_but_enter_says_yes_on_the_keyboard() {
+    let mut harness = question_on_screen();
+    type_text(&mut harness, "y");
+    type_text(&mut harness, "yes");
+    press(&mut harness, Key::Space);
+    press(&mut harness, Key::Tab);
+    assert_eq!(harness.state().outcome, None);
+}
+
+/// The dialog appears in the middle of other work. A key or a click that
+/// was meant for the window under it must not allow anything.
+#[test]
+fn question_takes_no_yes_in_its_first_half_second() {
+    // A hundredth of a second per frame.
+    let mut harness = question(0.01);
+    press(&mut harness, Key::Enter);
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, None, "answered at once");
+
+    // Refusing needs no waiting.
+    press(&mut harness, Key::Escape);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+
+    let mut harness = question(0.01);
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, None);
+    // 0.6 s later.
+    harness.run_steps(60);
+    assert_eq!(harness.state().outcome, None, "an early key is not kept");
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+#[test]
+fn ok_button_works_once_the_half_second_is_over() {
+    let mut harness = question(0.01);
+    harness.run_steps(60);
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+/// Enter held down since before the dialog came up keeps arriving, and
+/// the dialog cannot tell that from a new press: such a key allows nothing
+/// until it has been let go.
+#[test]
+fn key_held_down_since_before_the_dialog_is_not_an_answer() {
+    let enter = |pressed| Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    // A hundredth of a second per frame, the key arrives with each one:
+    // for the first half second and for another half after it.
+    let mut harness = question(0.01);
+    for _ in 0..100 {
+        harness.event(enter(true));
+        harness.step();
+    }
+    assert_eq!(harness.state().outcome, None);
+
+    harness.event(enter(false));
+    harness.step();
+    assert_eq!(harness.state().outcome, None, "letting go allows nothing");
+    harness.event(enter(true));
+    harness.step();
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+#[test]
+fn allowed_outcome_is_printed_as_such() {
+    assert_eq!(format!("{:?}", Outcome::Allowed), "Allowed");
+}
+
+/// The line that says what is wrong with the request as a whole is as
+/// large as the heading, and larger than a line that warns about a fact.
+#[test]
+fn alert_is_as_large_as_the_heading() {
+    let mut harness = question(0.25);
+    harness.run();
+    let height = |label: &str| harness.get_by_label(label).rect().height();
+    let mut lines = QUESTION_BODY.lines();
+    let heading = lines.next().unwrap();
+    let alert = lines.next().unwrap();
+    assert_eq!(height(alert), height(heading));
+    assert!(height(alert) > height("Кто:  ssh db (pid 41202)"));
+}
+
+/// An alert in any language stands out in a dialog of any language, and a
+/// line that only warns is not taken for one.
+#[test]
+fn alert_is_told_by_its_first_word_in_every_language() {
+    for lang in Lang::ALL {
+        let texts = lang.texts();
+        let alert = format!("{}: что-то не так", texts.alert);
+        let warning = format!("      {}: что-то не так", texts.warning);
+        let fact = "Кто:  ssh db (pid 41202)";
+        let view = View {
+            body: format!("Вопрос?\n{alert}\n\n{fact}\n{warning}"),
+            ..view(Kind::Touch)
+        };
+        let mut harness = sized(view, [WIDTH, 420.0]);
+        harness.run();
+        let height = |label: &str| harness.get_by_label(label).rect().height();
+        assert!(height(&alert) > height(fact), "{lang:?}");
+        assert_eq!(height(&warning), height(fact), "{lang:?}");
+    }
+}
+
+/// The window is made wide enough for the alert, which is drawn in a larger
+/// font than the lines of facts.
+#[test]
+fn window_is_wide_enough_for_the_alert() {
+    let alert = "ОПАСНО: агент этого ключа не спрашивал yubihelper, ключом может воспользоваться кто угодно";
+    let view = View {
+        body: format!("Вопрос?\n{alert}\n\nКто:  ssh db (pid 41202)"),
+        mark: None,
+        ..view(Kind::Touch)
+    };
+    let narrow = measure(&lines("Вопрос?\nКто:  ssh db (pid 41202)"), None);
+    let size = measure(&view, None);
+    assert!(narrow.x < size.x && size.x <= WIDTH, "{narrow:?}, {size:?}");
+    let mut harness = sized(view, size.into());
+    harness.run();
+    let height = |label: &str| harness.get_by_label(label).rect().height();
+    // On one line: as tall as the heading, which is one line.
+    assert_eq!(height(alert), height("Вопрос?"));
+}
+
+/// Not a check: draws the dialog that asks a question to a PNG file for a
+/// human to look at. Runs only when `YKH_SNAPSHOT_DIR` names a directory.
+#[test]
+fn draw_question_for_inspection() {
+    let Some(dir) = std::env::var_os("YKH_SNAPSHOT_DIR") else {
+        return;
+    };
+    let fonts = std::env::var_os("YKH_EMOJI_FONT")
+        .map(|font| with_emoji_font(std::fs::read(font).expect("the emoji font")));
+    let view = question_view();
+    let size = measure(&view, fonts.as_ref());
+    let mut harness = Harness::builder()
+        .with_size(size + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .wgpu()
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::default(),
+        );
+    if let Some(fonts) = &fonts {
+        harness.ctx.set_fonts(fonts.clone());
+    }
+    // Past the time in which the button cannot be used yet.
+    harness.run_steps(4);
+    let image = harness.render().expect("rendering");
+    image
+        .save(std::path::Path::new(&dir).join("confirm.png"))
+        .expect("saving the picture");
+}
+
+/// What the agent of another key asks for through `yubihelper-askpass`.
+const SECRET_BODY: &str = "Enter passphrase for key work laptop:";
+
+/// A dialog that takes a secret that is not the PIN of a YubiKey.
+fn secret_dialog() -> Harness<'static, State> {
+    let view = View {
+        title: "SSH-агент: вопрос".to_string(),
+        kind: Kind::Pin,
+        body: SECRET_BODY.to_string(),
+        mark: None,
+        lang: Lang::Ru,
+    };
+    Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::secret(),
+        )
+}
+
+/// A passphrase is as long as its owner made it.
+#[test]
+fn secret_that_is_no_pin_may_be_short_or_long() {
+    let mut harness = secret_dialog();
+    type_text(&mut harness, "a");
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, pin("a"));
+
+    let passphrase = "correct horse battery staple, и ещё немного";
+    let mut harness = secret_dialog();
+    type_text(&mut harness, passphrase);
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, pin(passphrase));
+}
+
+#[test]
+fn empty_secret_cannot_be_sent() {
+    let mut harness = secret_dialog();
+    press(&mut harness, Key::Enter);
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, None);
+}
+
+#[test]
+fn secret_stops_at_its_greatest_length() {
+    let mut harness = secret_dialog();
+    type_text(&mut harness, &"x".repeat(yubihelper::ui::SECRET_MAX + 10));
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        pin(&"x".repeat(yubihelper::ui::SECRET_MAX))
+    );
+}
+
+/// What the dialog says of the length of a PIN is true of a YubiKey only.
+#[test]
+fn secret_dialog_says_nothing_of_the_length_of_a_pin() {
+    let harness = dialog(Kind::Pin);
+    assert!(harness.query_by_label("PIN: от 6 до 8 символов").is_some());
+
+    let harness = secret_dialog();
+    assert!(harness.query_by_label_contains("от 6 до 8").is_none());
+}
+
+#[test]
+fn typed_secret_is_not_shown() {
+    let mut harness = secret_dialog();
+    type_text(&mut harness, "hunter2");
+    assert!(harness.query_by_label_contains("hunter2").is_none());
+    assert!(harness.query_by_label("●●●●●●●").is_some());
+    press(&mut harness, Key::Escape);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
 }

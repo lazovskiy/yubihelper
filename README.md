@@ -22,6 +22,10 @@ malware, a touch cannot.
 - **Works with a forwarded agent, without trusting the host in the middle.**
   The dialog says the request was relayed and names the destination only when
   the signature itself carries it.
+- **Your other keys keep working.** `ssh` talks to one agent. The keys in the
+  agent of your desktop are offered after those of the YubiKey, `ssh-add`
+  goes on to that agent, and each use of such a key is asked about with the
+  same "who" and "where".
 - **One file, nothing to install around it.** The dialogs are built in: no
   askpass, no pinentry, no PKCS#11 module. English, Russian and Finnish.
 - **Starts like `ssh-agent`.** `eval $(yubihelper agent)`, the options you
@@ -88,7 +92,8 @@ On Linux it can run as a service of the graphical session instead, see
 `yubihelper desktop-entry` gives the dialogs their icon in the dock.
 
 **3. Point `ssh` at it** in `~/.ssh/config`, whatever other agent the desktop
-runs:
+runs. The keys of that agent stay in use, see
+[USAGE.md](USAGE.md#keys-of-another-agent):
 
 ```
 Host *
@@ -117,15 +122,20 @@ The dialog with the same three emoji appears; read it and touch the key.
   under any agent.
 - **A touch wait cannot be interrupted.** After "Cancel" the client is refused
   at once, but the key stays busy for about 15 seconds.
-- **Keys:** RSA 1024/2048 and ECDSA P-256/P-384. No Ed25519, no RSA 3072/4096, no
-  SSH user certificates.
+- **Keys on the YubiKey:** RSA 1024/2048 and ECDSA P-256/P-384. No Ed25519, no
+  RSA 3072/4096, no SSH user certificates.
+- **A key of another agent is asked about with a click**, "OK" or "Cancel":
+  there is nothing to touch. The question covers what comes through
+  yubihelper; a program of yours can go to that agent directly, unless the
+  agent itself asks about the key and yubihelper is [its
+  askpass](USAGE.md#a-key-its-own-agent-asks-about).
 - **The dialog informs, it does not authorise.** If the key blinks and there
   is no dialog, do not touch it.
 
 ## More
 
-- [USAGE.md](USAGE.md): options of the agent, the configuration file, marks,
-  languages, limitations.
+- [USAGE.md](USAGE.md): options of the agent, keys of another agent, the
+  configuration file, marks, languages, limitations.
 - [HOW_IT_WORKS.md](HOW_IT_WORKS.md): what happens to a request, the security
   model, why a touch wait cannot be cancelled.
 - [BUILDING.md](BUILDING.md): building from source, the portable Docker

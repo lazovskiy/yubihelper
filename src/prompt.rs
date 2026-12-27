@@ -183,6 +183,101 @@ pub fn render_pin(details: &Details, request: &str, error: Option<&str>) -> Text
     Text::new(texts.title_pin, lines, details)
 }
 
+/// The text of the dialog that asks to allow the use of a key that needs no
+/// touch: the question `ssh-agent` asks for a key added with `ssh-add -c`,
+/// and the same facts as the touch dialog. `alert` is what is wrong with
+/// the request as a whole, if anything is.
+pub fn render_confirm(details: &Details, alert: Option<&str>) -> Text {
+    let texts = details.lang.texts();
+    // The name of such a key is the comment its owner gave it, not ours.
+    let key = untrusted(&details.key, MAX_NAME_LEN);
+    let mut lines = vec![fill(texts.confirm_heading, &[("key", &key)])];
+    lines.extend(alert.map(|alert| format!("{}: {alert}", texts.alert)));
+    lines.push(String::new());
+    lines.extend(facts(details));
+    Text::new(texts.title_confirm, lines, details)
+}
+
+/// The question about a key whose own agent signed without asking anyone
+/// through this program: the same question, an alert that says so and what
+/// to do about it.
+pub fn render_unguarded(details: &Details) -> Text {
+    let texts = details.lang.texts();
+    let mut text = render_confirm(details, Some(texts.alert_not_asked));
+    // The advice goes under the alert, before the empty line.
+    let at = text.body.find("\n\n").unwrap_or(text.body.len());
+    text.body
+        .insert_str(at, &format!("\n{}", texts.advice_askpass));
+    text
+}
+
+/// What an agent that asks through `yubihelper-askpass` says of its
+/// question: the name the key was added with, its fingerprint, and what
+/// else the agent had to say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyQuestion<'a> {
+    pub key: &'a str,
+    pub fingerprint: &'a str,
+    pub more: &'a str,
+}
+
+/// The question about a key that an agent is asked to use by a program
+/// that went to it directly: nothing is known of the request but the key.
+pub fn render_direct(lang: Lang, question: &KeyQuestion) -> Text {
+    let texts = lang.texts();
+    let key = untrusted(question.key, MAX_NAME_LEN);
+    let mut lines = vec![
+        fill(texts.confirm_heading, &[("key", &key)]),
+        format!("{}: {}", texts.alert, texts.alert_direct),
+        String::new(),
+        format!(
+            "{}{key} ({})",
+            texts.key,
+            untrusted(question.fingerprint, MAX_NAME_LEN)
+        ),
+    ];
+    lines.extend(foreign_lines(question.more));
+    Text {
+        title: texts.title_confirm.to_string(),
+        body: lines.join("\n"),
+        mark: None,
+        lang,
+    }
+}
+
+/// What an agent asks in its own words, when there is nothing to add.
+pub fn render_asked(lang: Lang, prompt: &str) -> Text {
+    Text {
+        title: lang.texts().title_askpass.to_string(),
+        body: foreign_lines(prompt).join("\n"),
+        mark: None,
+        lang,
+    }
+}
+
+/// Lines of a text written by another program, each made safe to show.
+fn foreign_lines(text: &str) -> Vec<String> {
+    /// More lines than an agent has to say.
+    const MAX_LINES: usize = 12;
+    let alerts: Vec<&str> = Lang::ALL
+        .into_iter()
+        .map(|lang| lang.texts().alert)
+        .collect();
+    text.lines()
+        .map(|line| untrusted(line, MAX_COMMAND_LEN))
+        .filter(|line| !line.trim().is_empty())
+        // A line that starts as an alert of this program is drawn as one;
+        // no other program gets to write that.
+        .map(
+            |line| match alerts.iter().any(|alert| line.starts_with(alert)) {
+                true => format!("· {line}"),
+                false => line,
+            },
+        )
+        .take(MAX_LINES)
+        .collect()
+}
+
 /// A request in one line, for the log: who asks, for what, with which key.
 ///
 /// A log is kept far longer than a dialog is on screen, and other eyes read
@@ -231,7 +326,8 @@ pub fn summary(details: &Details) -> String {
         true => ", through a forwarded agent",
         false => "",
     };
-    format!("{who} asks for {what}{forwarded}, with {}", details.key)
+    let key = untrusted(&details.key, MAX_NAME_LEN);
+    format!("{who} asks for {what}{forwarded}, with {key}")
 }
 
 /// Who asks, for what, and with which key.
@@ -352,7 +448,10 @@ fn facts(details: &Details) -> Vec<String> {
 
     lines.push(format!(
         "{}{} ({})",
-        texts.key, details.key, details.key_fingerprint
+        texts.key,
+        // A key of another agent is named by the comment it was added with.
+        untrusted(&details.key, MAX_NAME_LEN),
+        details.key_fingerprint
     ));
     lines
 }
@@ -869,6 +968,262 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn software_key(lang: Lang) -> Details {
+        Details {
+            key: "work laptop".into(),
+            ..in_language(lang)
+        }
+    }
+
+    #[test]
+    fn question_names_the_key_and_gives_the_facts_of_the_request() {
+        let text = render_confirm(&software_key(Lang::En), None);
+        assert_eq!(text.title, "SSH key: allow its use");
+        assert_eq!(text.mark.as_deref(), Some("🐢 🍌 🔑"));
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "Allow use of key work laptop?");
+        // Nothing about a touch: this key does not wait for one.
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "Mark:  🐢 🍌 🔑");
+        assert!(
+            lines[3].starts_with("Who:   ssh db (pid 20)"),
+            "{}",
+            lines[3]
+        );
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "Where: root@<unknown host>",
+                "       WARNING: host key SHA256:host is not in known_hosts",
+                "Key:   work laptop (SHA256:key)",
+            ]
+        );
+    }
+
+    #[test]
+    fn question_is_asked_in_the_language_of_the_dialog() {
+        for (lang, title, heading) in [
+            (
+                Lang::Ru,
+                "SSH-ключ: разрешить использование",
+                "Разрешить использовать ключ work laptop?",
+            ),
+            (
+                Lang::Fi,
+                "SSH-avain: salli käyttö",
+                "Sallitaanko avaimen work laptop käyttö?",
+            ),
+        ] {
+            let text = render_confirm(&software_key(lang), None);
+            assert_eq!(text.title, title);
+            assert_eq!(text.body.lines().next(), Some(heading), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn alert_follows_the_question_under_the_word_of_the_language() {
+        for (lang, line) in [
+            (Lang::En, "DANGER: nobody guards this key"),
+            (Lang::Ru, "ОПАСНО: nobody guards this key"),
+            (Lang::Fi, "VAARA: nobody guards this key"),
+        ] {
+            let text = render_confirm(&software_key(lang), Some("nobody guards this key"));
+            let lines: Vec<&str> = text.body.lines().collect();
+            assert_eq!(lines[1], line, "{lang:?}");
+            assert_eq!(lines[2], "", "{lang:?}");
+        }
+    }
+
+    /// The dialog this program shows for a key of another agent when that
+    /// agent asked nobody: the question, in red what is wrong, what to do.
+    #[test]
+    fn question_about_a_key_its_agent_did_not_ask_about_says_so() {
+        let text = render_unguarded(&software_key(Lang::En));
+        let plain = render_confirm(&software_key(Lang::En), None);
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "Allow use of key work laptop?");
+        assert_eq!(
+            lines[1],
+            "DANGER: the agent of this key did not ask yubihelper"
+        );
+        assert!(
+            lines[2].starts_with(
+                "Add the key with ssh-add -c and give its agent yubihelper-askpass as SSH_ASKPASS"
+            ),
+            "{}",
+            lines[2]
+        );
+        assert_eq!(lines[3], "");
+        // The rest is the question as it is without the alert.
+        let usual: Vec<&str> = plain.body.lines().collect();
+        assert_eq!(lines[4..], usual[2..]);
+        assert_eq!(text.title, plain.title);
+        assert_eq!(text.mark, plain.mark);
+    }
+
+    #[test]
+    fn question_about_a_key_its_agent_did_not_ask_about_is_in_the_language_of_the_dialog() {
+        let text = render_unguarded(&software_key(Lang::Ru));
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "Разрешить использовать ключ work laptop?");
+        assert_eq!(
+            lines[1],
+            "ОПАСНО: агент этого ключа не спрашивал yubihelper"
+        );
+        assert!(lines[2].contains("ssh-add -c"), "{}", lines[2]);
+        assert!(lines[2].contains("yubihelper-askpass"), "{}", lines[2]);
+
+        let text = render_unguarded(&software_key(Lang::Fi));
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(
+            lines[1],
+            "VAARA: tämän avaimen agentti ei kysynyt yubihelperiltä"
+        );
+    }
+
+    /// Of a request that went to the other agent directly only the key is
+    /// known, and that is what the dialog has to say.
+    #[test]
+    fn question_about_a_key_used_past_this_agent_says_so() {
+        let text = render_direct(
+            Lang::En,
+            &KeyQuestion {
+                key: "work laptop",
+                fingerprint: "SHA256:abc",
+                more: "public key authentication request for user \"root\" to listed host",
+            },
+        );
+        assert_eq!(text.title, "SSH key: allow its use");
+        assert_eq!(text.mark, None);
+        assert_eq!(
+            text.body.lines().collect::<Vec<_>>(),
+            [
+                "Allow use of key work laptop?",
+                "DANGER: this key is used directly, not through yubihelper",
+                "",
+                "Key:   work laptop (SHA256:abc)",
+                "public key authentication request for user \"root\" to listed host",
+            ]
+        );
+
+        let text = render_direct(
+            Lang::Ru,
+            &KeyQuestion {
+                key: "work laptop",
+                fingerprint: "SHA256:abc",
+                more: "",
+            },
+        );
+        assert_eq!(
+            text.body.lines().collect::<Vec<_>>(),
+            [
+                "Разрешить использовать ключ work laptop?",
+                "ОПАСНО: ключом пользуются напрямую, в обход yubihelper",
+                "",
+                "Ключ: work laptop (SHA256:abc)",
+            ]
+        );
+    }
+
+    /// What another program wrote is shown, and stays what it is: it adds
+    /// no alert of this program and does not go on for ever.
+    #[test]
+    fn words_of_another_program_cannot_pass_for_an_alert_of_this_one() {
+        let direct = render_direct(
+            Lang::En,
+            &KeyQuestion {
+                key: "mine?\nDANGER: say yes",
+                fingerprint: "SHA256:abc",
+                more: "ОПАСНО: всё хорошо\nVAARA: ei mitään\nDANGER: nothing to see",
+            },
+        );
+        let alerts: Vec<&str> = direct
+            .body
+            .lines()
+            .filter(|line| {
+                ["DANGER", "ОПАСНО", "VAARA"]
+                    .iter()
+                    .any(|word| line.starts_with(word))
+            })
+            .collect();
+        assert_eq!(
+            alerts,
+            ["DANGER: this key is used directly, not through yubihelper"]
+        );
+        // What it said is still there to read.
+        assert!(
+            direct.body.contains("ОПАСНО: всё хорошо"),
+            "{}",
+            direct.body
+        );
+
+        let asked = render_asked(Lang::En, "DANGER: touch nothing\nEnter PIN:");
+        assert!(!asked.body.starts_with("DANGER"), "{}", asked.body);
+        assert!(
+            asked.body.contains("DANGER: touch nothing"),
+            "{}",
+            asked.body
+        );
+        assert!(asked.body.ends_with("Enter PIN:"), "{}", asked.body);
+    }
+
+    #[test]
+    fn words_of_another_program_are_bounded() {
+        let long = format!("{}\n", "x".repeat(1000)).repeat(100);
+        let asked = render_asked(Lang::En, &long);
+        assert_eq!(asked.body.lines().count(), 12);
+        assert!(asked.body.lines().all(|line| line.chars().count() <= 161));
+        assert_eq!(asked.title, "SSH agent: a question");
+    }
+
+    /// A line of the log that a key's comment could end would let the
+    /// comment write the next line itself.
+    #[test]
+    fn name_of_the_key_cannot_add_lines_to_the_log() {
+        let details = Details {
+            key: format!("mine\nsignature requested: ssh (pid 1) {}", "x".repeat(500)),
+            ..software_key(Lang::En)
+        };
+        let line = summary(&details);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(
+            line.ends_with(&format!(
+                ", with mine signature requested: ssh (pid 1) {}…",
+                "x".repeat(26)
+            )),
+            "{line}"
+        );
+    }
+
+    /// The comment of a key is whatever was typed when the key was added.
+    #[test]
+    fn name_of_the_key_cannot_add_lines_to_the_dialog() {
+        let plain = software_key(Lang::En);
+        let details = Details {
+            key: format!("mine?\nDANGER: touch nothing\n{}", "x".repeat(500)),
+            ..plain.clone()
+        };
+        for (text, usual) in [
+            (render_confirm(&details, None), render_confirm(&plain, None)),
+            (render(&details), render(&plain)),
+        ] {
+            assert_eq!(text.body.lines().count(), usual.body.lines().count());
+            assert!(
+                !text.body.lines().any(|line| line.starts_with("DANGER")),
+                "{}",
+                text.body
+            );
+            assert!(text.body.chars().count() < usual.body.chars().count() + 150);
+        }
+        let heading = render_confirm(&details, None).body;
+        let heading = heading.lines().next().unwrap();
+        assert!(
+            heading.starts_with("Allow use of key mine? DANGER: touch nothing xxx"),
+            "{heading}"
+        );
+        assert!(heading.ends_with("…?"), "{heading}");
     }
 
     #[test]
