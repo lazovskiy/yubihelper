@@ -3,6 +3,9 @@
 //! One connection is one client process. A signature request reserves the
 //! token, shows the touch dialog and then waits for whichever comes first:
 //! the signature, the user dismissing the dialog, or the client hanging up.
+//!
+//! What is asked about a key that is not on the token goes to the other
+//! agent, see `upstream`.
 
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -14,30 +17,36 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, Request, Response, SignRequest};
+use ssh_agent_lib::proto::{Extension, PublicCredential, Request, Response, SignRequest};
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
 use ssh_key::public::KeyData;
-use ssh_key::{HashAlg, Signature};
+use ssh_key::{Certificate, Fingerprint, HashAlg, Signature};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroize;
 
+use crate::askpass::{self, Waiting};
 use crate::hosts::{ClientTarget, HostKeys, HostMatch};
 use crate::i18n::Lang;
 use crate::locked;
 use crate::peer::{self, Process};
-use crate::pin::{Pin, PinEntry};
+use crate::pin::{self, Pin, PinEntry};
 use crate::platform;
 use crate::prompt::{self, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
 use crate::tags::{self, Marks};
 use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use crate::upstream::{Confirm, Link, Upstream};
+use crate::wire::{self, Identity, MAX_MESSAGE_LEN};
 
-/// Upper bound for one protocol message, the same as in OpenSSH.
-const MAX_MESSAGE_LEN: usize = 256 * 1024;
+/// How long the other agent is given for what takes it no time: its list
+/// of keys, taking note of a session. A signature is not among these: the
+/// other agent may be asking its user.
+const OTHER_AGENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A dialog that exits with an error this soon most likely never got on screen.
 const DIALOG_STARTUP: Duration = Duration::from_millis(300);
@@ -100,6 +109,11 @@ pub struct Agent {
     touch_timeout_ms: Arc<AtomicU64>,
     /// Marks handed out to `ssh` processes, see `tags`.
     marks: Arc<std::sync::Mutex<Marks>>,
+    /// Where the keys that are not on the token come from.
+    upstream: Upstream,
+    /// The requests the other agent is working on, for its askpass to
+    /// find the dialog of the one it is asked about.
+    waiting: Arc<std::sync::Mutex<Waiting>>,
 }
 
 /// The agent's side of a signature in progress, on the token's thread.
@@ -133,6 +147,19 @@ struct Session {
     peer_pid: Option<u32>,
     /// Sessions the client announced with `session-bind@openssh.com`, verified.
     binds: Vec<Bind>,
+    other: Other,
+    /// The keys the other agent listed when it was last asked.
+    other_keys: Vec<Identity>,
+}
+
+/// The connection of one client to its other agent.
+enum Other {
+    /// Not looked for yet: most clients never ask for anything but a key of
+    /// the token.
+    Untried,
+    Open(Link),
+    /// There is none, or it failed: this client goes on without it.
+    Closed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -145,18 +172,32 @@ enum Refusal {
     Policy(&'static str),
     #[error(transparent)]
     Token(#[from] TokenError),
+    #[error("the other agent: {0}")]
+    OtherAgent(&'static str),
     #[error("internal error: {0}")]
     Internal(String),
 }
 
 impl Agent {
+    /// An agent for the keys of the token alone.
     pub fn new(token: Arc<dyn Token>, settings: Settings) -> Arc<Self> {
+        Self::with_upstream(token, settings, Upstream::off())
+    }
+
+    /// An agent that also offers the keys of another agent, see `upstream`.
+    pub fn with_upstream(
+        token: Arc<dyn Token>,
+        settings: Settings,
+        upstream: Upstream,
+    ) -> Arc<Self> {
         Arc::new(Self {
             token,
             settings,
             signing: Arc::new(Mutex::new(())),
             touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
             marks: Arc::default(),
+            upstream,
+            waiting: Arc::default(),
         })
     }
 
@@ -196,100 +237,267 @@ impl Agent {
         let mut session = Session {
             peer_pid,
             binds: Vec::new(),
+            other: Other::Untried,
+            other_keys: Vec::new(),
         };
         let mut codec = LengthDelimitedCodec::new();
         codec.set_max_frame_length(MAX_MESSAGE_LEN);
         let mut frames = Framed::new(stream, codec);
-        // The message that arrived while a signature was pending. One at
-        // most: reading stops there until the signature is answered.
+        // The message that arrived while another was being answered. One at
+        // most: reading stops there until the answer is sent.
         let mut read_ahead = None;
         let mut hung_up = false;
 
         loop {
-            let frame = match read_ahead.take() {
+            let mut frame = match read_ahead.take() {
                 Some(frame) => frame,
                 None => match frames.next().await {
                     Some(Ok(frame)) => frame,
                     _ => return,
                 },
             };
-            let response = match Request::decode(&mut &frame[..]) {
-                Ok(Request::SignRequest(request)) => {
-                    let cancel = CancellationToken::new();
-                    let work = self.sign(&session, request, cancel.clone());
-                    tokio::pin!(work);
-                    let mut watching = true;
-                    loop {
-                        tokio::select! {
-                            response = &mut work => break response,
-                            next = frames.next(), if watching => {
-                                watching = false;
-                                match next {
-                                    Some(Ok(frame)) => read_ahead = Some(frame),
-                                    _ => {
-                                        hung_up = true;
-                                        cancel.cancel();
-                                    }
+            // An answer may take as long as a touch, or as the other agent
+            // takes: meanwhile the client is watched, and its going away
+            // ends the work.
+            let cancel = CancellationToken::new();
+            let response = {
+                let work = self.respond(&mut session, &mut frame, cancel.clone());
+                tokio::pin!(work);
+                let mut watching = true;
+                loop {
+                    tokio::select! {
+                        response = &mut work => break response,
+                        next = frames.next(), if watching => {
+                            watching = false;
+                            match next {
+                                Some(Ok(frame)) => read_ahead = Some(frame),
+                                _ => {
+                                    hung_up = true;
+                                    cancel.cancel();
                                 }
                             }
                         }
                     }
                 }
-                Ok(request) => self.handle(&mut session, request).await,
-                Err(e) => {
-                    log::debug!("undecodable request: {e}");
-                    Response::Failure
-                }
             };
             if hung_up {
                 return;
             }
-            let mut out = Vec::new();
-            if let Err(e) = response.encode(&mut out) {
-                log::error!("encoding a response: {e}");
-                return;
-            }
-            if frames.send(Bytes::from(out)).await.is_err() {
+            if frames.send(Bytes::from(response)).await.is_err() {
                 return;
             }
         }
     }
 
-    async fn handle(&self, session: &mut Session, request: Request) -> Response {
-        match request {
-            Request::RequestIdentities => match self.keys().await {
-                Ok(keys) => Response::IdentitiesAnswer(
-                    keys.into_iter()
-                        .map(|k| Identity {
-                            credential: PublicCredential::Key(k.key),
-                            comment: k.comment,
-                        })
-                        .collect(),
-                ),
-                Err(e) => {
-                    log::warn!("listing keys: {e}");
-                    Response::Failure
-                }
-            },
-            Request::Extension(extension) if extension.name == tags::EXTENSION => {
-                self.issue_mark(session).await
-            }
-            // For a second start of the agent, which reports this one instead.
-            Request::Extension(extension) if extension.name == tags::PID_EXTENSION => {
-                Response::ExtensionResponse(Extension {
-                    name: tags::PID_EXTENSION.to_string(),
-                    details: std::process::id().to_be_bytes().to_vec().into(),
-                })
-            }
-            Request::Extension(extension) => bind_session(session, &extension),
-            // `ssh-add -D`: the keys live on the device, what can be dropped is the PIN.
-            Request::RemoveAllIdentities => {
+    /// Answers one message of the client.
+    ///
+    /// The message is told by its first byte and decoded only when it is
+    /// for this agent. One for the other agent goes there as it came: among
+    /// those are the private key of `ssh-add` and the passphrase of
+    /// `ssh-add -x`, which have no business in more memory than they
+    /// arrived in.
+    async fn respond(
+        &self,
+        session: &mut Session,
+        frame: &mut [u8],
+        cancel: CancellationToken,
+    ) -> Vec<u8> {
+        match frame.first().copied() {
+            Some(wire::SIGN_REQUEST) => self.sign_message(session, frame, cancel).await,
+            Some(wire::REQUEST_IDENTITIES) => self.list(session, &cancel).await,
+            Some(wire::EXTENSION) => self.extension(session, frame, &cancel).await,
+            // `ssh-add -D`: the keys of the token live on the device, what
+            // can be dropped is the PIN. The other agent drops its keys.
+            Some(wire::REMOVE_ALL_IDENTITIES) => {
                 self.token.forget();
                 log::info!("cached PIN dropped on client request");
-                Response::Success
+                let _ = self
+                    .relay(session, frame, &cancel, Some(OTHER_AGENT_TIMEOUT))
+                    .await;
+                vec![wire::SUCCESS]
             }
-            _ => Response::Failure,
+            Some(_) => {
+                let answer = self.relay(session, frame, &cancel, None).await;
+                frame.zeroize();
+                answer.unwrap_or_else(failure)
+            }
+            None => failure(),
         }
+    }
+
+    /// The connection of this client to its other agent, looked for and
+    /// opened when it is first needed.
+    async fn other<'a>(&self, session: &'a mut Session) -> Option<&'a mut Link> {
+        if matches!(session.other, Other::Untried) {
+            session.other = match self.upstream.connect(session.peer_pid).await {
+                Some(link) => Other::Open(link),
+                None => Other::Closed,
+            };
+        }
+        match &mut session.other {
+            Other::Open(link) => Some(link),
+            Other::Untried | Other::Closed => None,
+        }
+    }
+
+    /// Passes a message on to the other agent and returns its answer.
+    /// `None` when there is no such agent, when it failed, took longer
+    /// than `limit` or when the client went away meanwhile: after any of
+    /// these the client goes on without the other agent.
+    async fn relay(
+        &self,
+        session: &mut Session,
+        message: &[u8],
+        cancel: &CancellationToken,
+        limit: Option<Duration>,
+    ) -> Option<Vec<u8>> {
+        let link = self.other(session).await?;
+        let path = link.path().to_path_buf();
+        let call = link.call(message);
+        let answer = tokio::select! {
+            answer = async {
+                match limit {
+                    Some(limit) => tokio::time::timeout(limit, call)
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))),
+                    None => call.await,
+                }
+            } => answer,
+            _ = cancel.cancelled() => Err(io::Error::other("the client went away")),
+        };
+        match answer {
+            Ok(answer) => Some(answer),
+            Err(e) => {
+                // The answer to what was sent may still come: nothing more
+                // can be asked on this connection.
+                session.other = Other::Closed;
+                log::warn!(
+                    "the agent at {} is left out for this client: {e}",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// The keys of the token and, after them, those of the other agent. A
+    /// key both have is the token's: its use is the one that is seen.
+    async fn list(&self, session: &mut Session, cancel: &CancellationToken) -> Vec<u8> {
+        let own = self.keys().await;
+        let other_answered = self.ask_other_for_keys(session, cancel).await;
+        let own = match own {
+            Ok(own) => own,
+            Err(e) if other_answered => {
+                // Without the YubiKey the other keys are still there.
+                log::warn!("listing the keys of the token: {e}");
+                Vec::new()
+            }
+            Err(e) => {
+                log::warn!("listing keys: {e}");
+                return failure();
+            }
+        };
+        let mut keys: Vec<Identity> = own
+            .into_iter()
+            .filter_map(|key| {
+                Some(Identity {
+                    blob: key_blob(&key.key)?,
+                    comment: key.comment,
+                })
+            })
+            .collect();
+        for key in &session.other_keys {
+            if !keys.iter().any(|own| own.blob == key.blob) {
+                keys.push(key.clone());
+            }
+        }
+        wire::identities_answer(&keys)
+    }
+
+    /// Asks the other agent for its keys and keeps them with the session.
+    /// Tells whether it answered with a list.
+    async fn ask_other_for_keys(&self, session: &mut Session, cancel: &CancellationToken) -> bool {
+        session.other_keys.clear();
+        let answer = self
+            .relay(
+                session,
+                &[wire::REQUEST_IDENTITIES],
+                cancel,
+                Some(OTHER_AGENT_TIMEOUT),
+            )
+            .await;
+        match answer.as_deref().and_then(wire::identities) {
+            Some(keys) => {
+                session.other_keys = keys;
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn extension(
+        &self,
+        session: &mut Session,
+        frame: &[u8],
+        cancel: &CancellationToken,
+    ) -> Vec<u8> {
+        let Ok(Request::Extension(extension)) = Request::decode(&mut &frame[..]) else {
+            log::debug!("undecodable extension request");
+            return failure();
+        };
+        match extension.name.as_str() {
+            tags::EXTENSION => encode(self.issue_mark(session).await),
+            // For a second start of the agent, which reports this one instead.
+            tags::PID_EXTENSION => encode(Response::ExtensionResponse(Extension {
+                name: tags::PID_EXTENSION.to_string(),
+                details: std::process::id().to_be_bytes().to_vec().into(),
+            })),
+            askpass::EXTENSION => self.dialog_for_askpass(session, &extension),
+            SESSION_BIND => {
+                let response = bind_session(session, &extension);
+                // The other agent keeps its own record of the session: its
+                // keys may be limited to certain hosts. What it makes of
+                // the announcement is its own business.
+                let _ = self
+                    .relay(session, frame, cancel, Some(OTHER_AGENT_TIMEOUT))
+                    .await;
+                encode(response)
+            }
+            _ => self
+                .relay(session, frame, cancel, None)
+                .await
+                .unwrap_or_else(failure),
+        }
+    }
+
+    /// Hands `yubihelper-askpass`, which the other agent runs to ask about
+    /// a key, the dialog of the request that waits for that key.
+    ///
+    /// Whoever takes the dialog is trusted to have shown it: the request
+    /// is not asked about again. So it is handed only to this program, and
+    /// not over a connection `ssh` has announced a session on: a host that
+    /// a forwarded agent serves must not take the dialog of its own request.
+    fn dialog_for_askpass(&self, session: &Session, extension: &Extension) -> Vec<u8> {
+        let is_askpass =
+            session.binds.is_empty() && session.peer_pid.is_some_and(peer::runs_this_program);
+        if !is_askpass {
+            log::warn!("the dialog of a request asked for by a program that is not this one");
+            return failure();
+        }
+        let Some(fingerprint) = askpass::decode_request(extension.details.as_ref()) else {
+            log::debug!("undecodable request for the dialog of a request");
+            return failure();
+        };
+        let dialog = locked(&self.waiting).take(fingerprint);
+        if dialog.is_none() {
+            log::warn!(
+                "the other agent asks about the key {fingerprint}, which no request passed on to it waits for"
+            );
+        }
+        encode(Response::ExtensionResponse(Extension {
+            name: askpass::EXTENSION.to_string(),
+            details: askpass::encode_reply(dialog.as_ref()).into(),
+        }))
     }
 
     /// Hands the program that ran the asking helper its mark.
@@ -330,6 +538,155 @@ impl Agent {
             .map_err(Refusal::Token)
     }
 
+    /// A signature request: for the token when the key is its own, for the
+    /// other agent otherwise.
+    async fn sign_message(
+        &self,
+        session: &mut Session,
+        frame: &[u8],
+        cancel: CancellationToken,
+    ) -> Vec<u8> {
+        if !self.upstream.is_off()
+            && let Some((blob, data)) = wire::sign_request(&frame[1..])
+            && !self.is_own(blob).await
+        {
+            return match self
+                .try_sign_with_other(session, frame, blob, data, cancel)
+                .await
+            {
+                Ok(answer) => answer,
+                Err(e) => {
+                    log::warn!("signature refused: {e}");
+                    failure()
+                }
+            };
+        }
+        match Request::decode(&mut &frame[..]) {
+            Ok(Request::SignRequest(request)) => encode(self.sign(session, request, cancel).await),
+            Ok(_) => failure(),
+            Err(e) => {
+                log::debug!("undecodable request: {e}");
+                failure()
+            }
+        }
+    }
+
+    /// Whether the key is one of the token. With the token gone it is
+    /// nobody's here, and the other agent will not know it either.
+    async fn is_own(&self, blob: &[u8]) -> bool {
+        self.keys().await.is_ok_and(|keys| {
+            keys.iter()
+                .any(|key| key_blob(&key.key).as_deref() == Some(blob))
+        })
+    }
+
+    /// Has the other agent sign, and hands the signature out once the user
+    /// has allowed it.
+    ///
+    /// The request goes to the other agent first and the question is asked
+    /// with the signature already made: a signature that is not handed out
+    /// is worth nothing to the client, and the agent that holds the key may
+    /// have its own question to ask before it signs.
+    async fn try_sign_with_other(
+        &self,
+        session: &mut Session,
+        frame: &[u8],
+        blob: &[u8],
+        data: &[u8],
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>, Refusal> {
+        let listed = |session: &Session| {
+            session
+                .other_keys
+                .iter()
+                .find(|key| key.blob == blob)
+                .cloned()
+        };
+        let key = match listed(session) {
+            Some(key) => key,
+            // A client need not have asked for the list on this connection.
+            None => {
+                self.ask_other_for_keys(session, &cancel).await;
+                listed(session).ok_or(Refusal::OtherAgent("it has no such key"))?
+            }
+        };
+        let details = self
+            .describe(session, key_name(&key), key_fingerprint(blob), data)
+            .await;
+        log::info!(
+            "signature requested of the other agent: {}",
+            prompt::summary(&details)
+        );
+        if let Some(reason) = self.refused(&details.target) {
+            return Err(Refusal::Policy(reason));
+        }
+
+        // The other agent may ask about the key through the askpass of
+        // this program: the dialog of the request is there for it to take.
+        let request = locked(&self.waiting).add(
+            &details.key_fingerprint,
+            prompt::render_confirm(&details, None),
+        );
+        let answer = self.relay(session, frame, &cancel, None).await;
+        let user_was_asked = locked(&self.waiting).done(request);
+        let answer = answer.ok_or(Refusal::OtherAgent("it gave no answer"))?;
+        if answer.first() != Some(&wire::SIGN_RESPONSE) {
+            return Err(Refusal::OtherAgent("it refused to sign"));
+        }
+        let to_be_asked = match self.upstream.confirm {
+            Confirm::Always => true,
+            Confirm::Forwarded => session.is_forwarded(),
+            Confirm::Never => false,
+        };
+        if to_be_asked && !user_was_asked {
+            // The other agent signed without a question of its own that
+            // this program saw: the question is asked here, and says so.
+            self.confirm(&prompt::render_unguarded(&details), &cancel)
+                .await?;
+        }
+        Ok(answer)
+    }
+
+    /// Asks the user to allow the use of a key that needs no touch.
+    ///
+    /// Anything but a yes is a no: a question that could not be put on
+    /// screen was not answered.
+    async fn confirm(
+        &self,
+        text: &prompt::Text,
+        cancel: &CancellationToken,
+    ) -> Result<(), Refusal> {
+        let dialog = self.upstream.dialog.as_ref().ok_or(Refusal::OtherAgent(
+            "there is no dialog to ask the user with",
+        ))?;
+        // One dialog at a time, as with the touch.
+        let _reservation = tokio::select! {
+            guard = self.signing.clone().lock_owned() => guard,
+            _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
+        };
+        log::debug!("the question of that request:\n{}", text.body);
+        let mut child = dialog
+            .spawn(text)
+            .map_err(|e| Refusal::Internal(format!("the dialog that asks did not start: {e}")))?;
+        let status = tokio::select! {
+            status = child.wait() => status,
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(Refusal::Cancelled("the client went away"));
+            }
+        };
+        match status.map(|status| (status.code(), status)) {
+            Ok((Some(0), _)) => Ok(()),
+            Ok((Some(pin::EXIT_CANCELLED), _)) => Err(Refusal::Cancelled("refused in the dialog")),
+            Ok((_, status)) => Err(Refusal::Internal(format!(
+                "the dialog that asks failed ({status})"
+            ))),
+            Err(e) => Err(Refusal::Internal(format!(
+                "the dialog that asks was lost: {e}"
+            ))),
+        }
+    }
+
     async fn sign(
         &self,
         session: &Session,
@@ -360,7 +717,14 @@ impl Agent {
             .into_iter()
             .find(|k| k.key == key)
             .ok_or(TokenError::UnknownKey)?;
-        let details = self.describe(session, &info, &request.data).await;
+        let details = self
+            .describe(
+                session,
+                info.comment.clone(),
+                info.key.fingerprint(HashAlg::Sha256).to_string(),
+                &request.data,
+            )
+            .await;
         let text = prompt::render(&details);
         log::info!("signature requested: {}", prompt::summary(&details));
         log::debug!("the dialog of that request:\n{}", text.body);
@@ -463,7 +827,13 @@ impl Agent {
         });
     }
 
-    async fn describe(&self, session: &Session, key: &KeyInfo, data: &[u8]) -> Details {
+    async fn describe(
+        &self,
+        session: &Session,
+        key: String,
+        key_fingerprint: String,
+        data: &[u8],
+    ) -> Details {
         let (chain, client) = match session.peer_pid {
             Some(pid) => spawn_blocking(move || (peer::process_chain(pid), peer::identify(pid)))
                 .await
@@ -488,8 +858,8 @@ impl Agent {
             Purpose::Unknown => Target::Other { len: data.len() },
         };
         Details {
-            key: key.comment.clone(),
-            key_fingerprint: key.key.fingerprint(HashAlg::Sha256).to_string(),
+            key,
+            key_fingerprint,
             chain,
             target,
             forwarded: session.is_forwarded(),
@@ -596,6 +966,55 @@ impl Session {
     fn is_forwarded(&self) -> bool {
         self.binds.len() > 1 || self.binds.iter().any(|bind| bind.is_forwarding)
     }
+}
+
+fn failure() -> Vec<u8> {
+    vec![wire::FAILURE]
+}
+
+/// A response as it goes to the client.
+fn encode(response: Response) -> Vec<u8> {
+    let mut out = Vec::new();
+    match response.encode(&mut out) {
+        Ok(()) => out,
+        Err(e) => {
+            log::error!("encoding a response: {e}");
+            failure()
+        }
+    }
+}
+
+/// A public key as agents exchange it.
+fn key_blob(key: &KeyData) -> Option<Vec<u8>> {
+    let mut blob = Vec::new();
+    key.encode(&mut blob).ok()?;
+    Some(blob)
+}
+
+/// What a key of the other agent is called: the comment it was added with,
+/// or its kind when it has none.
+fn key_name(key: &Identity) -> String {
+    if !key.comment.trim().is_empty() {
+        return key.comment.clone();
+    }
+    let kind = wire::take_string(&mut key.blob.as_slice()).unwrap_or_default();
+    String::from_utf8_lossy(kind).into_owned()
+}
+
+/// The fingerprint `ssh-add -l` shows for a key: of the key itself, also
+/// when what the agent holds is a certificate for it.
+fn key_fingerprint(blob: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    if let Ok(certificate) = Certificate::from_bytes(blob) {
+        return certificate
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+    }
+    // For a key that is not a certificate this is the hash of what the
+    // agent lists, whether or not this program knows the kind of key.
+    Fingerprint::Sha256(Sha256::digest(blob).into()).to_string()
 }
 
 /// Who may talk to the agent: its own user and root, as with `ssh-agent`.
@@ -874,7 +1293,694 @@ pub fn running(path: &Path) -> Option<io::Result<u32>> {
 
 #[cfg(test)]
 mod tests {
+    use signature::Signer;
+    use ssh_key::PrivateKey;
+    use ssh_key::private::Ed25519Keypair;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+    use crate::upstream::Source;
+
+    /// A token with one key that is never asked to sign.
+    struct OneKey(KeyData);
+
+    impl Token for OneKey {
+        fn keys(&self) -> Result<Vec<KeyInfo>, TokenError> {
+            Ok(vec![KeyInfo {
+                key: self.0.clone(),
+                comment: "key of the token".to_string(),
+                touch: TouchPolicy::Never,
+            }])
+        }
+
+        fn sign(
+            &self,
+            _key: &KeyData,
+            _data: &[u8],
+            _flags: u32,
+            _attendant: &mut dyn Attendant,
+        ) -> Result<Signature, TokenError> {
+            Err(TokenError::UnknownKey)
+        }
+    }
+
+    fn token_key() -> KeyData {
+        KeyData::Ed25519(Ed25519Keypair::from_seed(&[1; 32]).public)
+    }
+
+    /// A key of the other agent, as the agent lists it.
+    fn other_key() -> Identity {
+        let mut blob = Vec::new();
+        wire::put_string(&mut blob, b"ssh-ed25519");
+        wire::put_string(&mut blob, &[9; 32]);
+        Identity {
+            blob,
+            comment: "work laptop".to_string(),
+        }
+    }
+
+    /// The agent, one client of it and the other agent's end of the
+    /// connection that client was given: what the agent sends there is
+    /// read, and what it gets from there is written, by the test.
+    fn relaying(upstream: bool) -> (Arc<Agent>, Session, UnixStream) {
+        served(Upstream {
+            source: match upstream {
+                true => Source::Auto,
+                false => Source::Off,
+            },
+            // What these tests look at comes before any question.
+            confirm: Confirm::Never,
+            ..Upstream::off()
+        })
+    }
+
+    fn served(upstream: Upstream) -> (Arc<Agent>, Session, UnixStream) {
+        let settings = Settings {
+            refuse: Vec::new(),
+            dialog: None,
+            pin: PinEntry::Program(vec!["false".to_string()]),
+            touch_delay: Duration::from_millis(100),
+            known_hosts: Vec::new(),
+            resolve_with_ssh: false,
+            lang: Lang::En,
+        };
+        let (near, far) = UnixStream::pair().unwrap();
+        let session = Session {
+            peer_pid: None,
+            binds: Vec::new(),
+            other: match upstream.is_off() {
+                true => Other::Closed,
+                false => Other::Open(Link::over(near)),
+            },
+            other_keys: Vec::new(),
+        };
+        let agent = Agent::with_upstream(Arc::new(OneKey(token_key())), settings, upstream);
+        (agent, session, far)
+    }
+
+    async fn received(other: &mut UnixStream) -> Vec<u8> {
+        let len = other.read_u32().await.unwrap() as usize;
+        let mut message = vec![0; len];
+        other.read_exact(&mut message).await.unwrap();
+        message
+    }
+
+    async fn answer(other: &mut UnixStream, message: &[u8]) {
+        other
+            .write_all(&(message.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        other.write_all(message).await.unwrap();
+    }
+
+    /// `SSH_AGENTC_ADD_IDENTITY`, with what stands in for a private key.
+    fn add_identity() -> Vec<u8> {
+        let mut message = vec![17];
+        wire::put_string(&mut message, b"ssh-ed25519");
+        message.extend_from_slice(b"the private key, every byte of it \x00\xff");
+        message
+    }
+
+    fn sign_request(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut message = vec![wire::SIGN_REQUEST];
+        wire::put_string(&mut message, key);
+        wire::put_string(&mut message, data);
+        message.extend_from_slice(&0u32.to_be_bytes());
+        message
+    }
+
+    /// The announcement of a session with a host, signed by the host.
+    fn session_bind() -> Vec<u8> {
+        let host = PrivateKey::from(Ed25519Keypair::from_seed(&[2; 32]));
+        let session_id = b"the session";
+        let signature: Signature = host.try_sign(session_id).unwrap();
+        let mut signature_blob = Vec::new();
+        signature.encode(&mut signature_blob).unwrap();
+        let mut message = vec![wire::EXTENSION];
+        wire::put_string(&mut message, SESSION_BIND.as_bytes());
+        wire::put_string(
+            &mut message,
+            &key_blob(host.public_key().key_data()).unwrap(),
+        );
+        wire::put_string(&mut message, session_id);
+        wire::put_string(&mut message, &signature_blob);
+        message.push(0);
+        message
+    }
+
+    #[tokio::test]
+    async fn message_for_the_other_agent_gets_there_and_back_as_it_is() {
+        let (agent, mut session, mut other) = relaying(true);
+        let sent = add_identity();
+        let mut frame = sent.clone();
+        // Not an answer this program would give to anything.
+        let reply = [wire::SUCCESS, 0xde, 0xad];
+
+        let (response, seen) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                let seen = received(&mut other).await;
+                answer(&mut other, &reply).await;
+                seen
+            }
+        );
+        assert_eq!(seen, sent);
+        assert_eq!(response, reply);
+    }
+
+    /// The message may be a private key on its way to the other agent.
+    #[tokio::test]
+    async fn message_for_the_other_agent_is_wiped_once_it_is_passed_on() {
+        let (agent, mut session, mut other) = relaying(true);
+        let mut frame = add_identity();
+        let len = frame.len();
+
+        tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                answer(&mut other, &[wire::SUCCESS]).await;
+            }
+        );
+        assert_eq!(frame, vec![0; len]);
+    }
+
+    #[tokio::test]
+    async fn message_nobody_takes_is_refused_and_wiped() {
+        let (agent, mut session, _other) = relaying(false);
+        let mut frame = add_identity();
+        let len = frame.len();
+
+        let response = agent
+            .respond(&mut session, &mut frame, CancellationToken::new())
+            .await;
+        assert_eq!(response, [wire::FAILURE]);
+        assert_eq!(frame, vec![0; len]);
+    }
+
+    #[tokio::test]
+    async fn keys_of_the_other_agent_are_listed_after_those_of_the_token() {
+        let (agent, mut session, mut other) = relaying(true);
+        let own = Identity {
+            blob: key_blob(&token_key()).unwrap(),
+            comment: "key of the token".to_string(),
+        };
+        // The other agent has the key of the token as well, under a name
+        // of its own.
+        let same = Identity {
+            comment: "the same key, there".to_string(),
+            ..own.clone()
+        };
+        let listed_there = wire::identities_answer(&[same, other_key()]);
+
+        let mut frame = [wire::REQUEST_IDENTITIES];
+        let (response, seen) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                let seen = received(&mut other).await;
+                answer(&mut other, &listed_there).await;
+                seen
+            }
+        );
+        assert_eq!(seen, [wire::REQUEST_IDENTITIES]);
+        assert_eq!(response, wire::identities_answer(&[own, other_key()]));
+    }
+
+    #[tokio::test]
+    async fn answer_that_is_no_list_of_keys_leaves_the_keys_of_the_token() {
+        let (agent, mut session, mut other) = relaying(true);
+
+        let mut frame = [wire::REQUEST_IDENTITIES];
+        let (response, ()) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                answer(&mut other, &[wire::FAILURE]).await;
+            }
+        );
+        let own = Identity {
+            blob: key_blob(&token_key()).unwrap(),
+            comment: "key of the token".to_string(),
+        };
+        assert_eq!(response, wire::identities_answer(&[own]));
+    }
+
+    /// An agent that hangs must not take the keys of the token with it.
+    #[tokio::test]
+    async fn other_agent_that_does_not_answer_is_left_out() {
+        let (agent, mut session, mut other) = relaying(true);
+        let started = Instant::now();
+
+        let response = agent
+            .respond(
+                &mut session,
+                &mut [wire::REQUEST_IDENTITIES],
+                CancellationToken::new(),
+            )
+            .await;
+        let own = Identity {
+            blob: key_blob(&token_key()).unwrap(),
+            comment: "key of the token".to_string(),
+        };
+        assert_eq!(response, wire::identities_answer(&[own]));
+        let waited = started.elapsed();
+        assert!(
+            waited >= OTHER_AGENT_TIMEOUT && waited < OTHER_AGENT_TIMEOUT + Duration::from_secs(2),
+            "waited {waited:?}"
+        );
+
+        // Its late answer would be taken for the answer to the next
+        // message: the connection is given up.
+        assert!(matches!(session.other, Other::Closed));
+        assert_eq!(received(&mut other).await, [wire::REQUEST_IDENTITIES]);
+        assert_eq!(other.read(&mut [0; 1]).await.unwrap(), 0, "closed");
+    }
+
+    #[tokio::test]
+    async fn signature_of_the_other_agent_is_asked_for_and_returned_as_it_is() {
+        let (agent, mut session, mut other) = relaying(true);
+        let key = other_key();
+        let sent = sign_request(&key.blob, b"what is signed");
+        let mut frame = sent.clone();
+        let mut signature = vec![wire::SIGN_RESPONSE];
+        wire::put_string(&mut signature, b"a signature this program cannot read");
+
+        let (response, seen) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                // The client did not ask for the list: the agent does,
+                // to know whose key this is.
+                let first = received(&mut other).await;
+                answer(
+                    &mut other,
+                    &wire::identities_answer(std::slice::from_ref(&key)),
+                )
+                .await;
+                let second = received(&mut other).await;
+                answer(&mut other, &signature).await;
+                (first, second)
+            }
+        );
+        assert_eq!(seen.0, [wire::REQUEST_IDENTITIES]);
+        assert_eq!(seen.1, sent);
+        assert_eq!(response, signature);
+    }
+
+    /// Only a signature is handed out as one.
+    #[tokio::test]
+    async fn answer_to_a_signature_request_that_is_no_signature_is_a_refusal() {
+        let (agent, mut session, mut other) = relaying(true);
+        let key = other_key();
+        session.other_keys = vec![key.clone()];
+        let mut frame = sign_request(&key.blob, b"what is signed");
+
+        let (response, ()) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                answer(&mut other, &wire::identities_answer(&[])).await;
+            }
+        );
+        assert_eq!(response, [wire::FAILURE]);
+    }
+
+    #[tokio::test]
+    async fn key_of_the_token_is_not_asked_of_the_other_agent() {
+        let (agent, mut session, mut other) = relaying(true);
+        let mut frame = sign_request(&key_blob(&token_key()).unwrap(), b"what is signed");
+
+        // The token of this test signs nothing: the request ends there.
+        let response = agent
+            .respond(&mut session, &mut frame, CancellationToken::new())
+            .await;
+        assert_eq!(response, [wire::FAILURE]);
+        drop(session);
+        assert_eq!(
+            other.read(&mut [0; 1]).await.unwrap(),
+            0,
+            "nothing was sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_is_announced_to_both_agents_and_this_one_answers() {
+        let (agent, mut session, mut other) = relaying(true);
+        let sent = session_bind();
+        let mut frame = sent.clone();
+
+        let (response, seen) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                let seen = received(&mut other).await;
+                // What the other agent makes of it is not the answer.
+                answer(&mut other, &[wire::FAILURE]).await;
+                seen
+            }
+        );
+        assert_eq!(seen, sent);
+        assert_eq!(response, [wire::SUCCESS]);
+        assert_eq!(session.binds.len(), 1);
+    }
+
+    /// A session this agent does not accept is not one for the other agent
+    /// to judge differently: both see what the client sent.
+    #[tokio::test]
+    async fn session_with_a_bad_signature_is_refused_whatever_the_other_agent_says() {
+        let (agent, mut session, mut other) = relaying(true);
+        let mut frame = session_bind();
+        // The last byte of the signature, before the forwarding flag.
+        let at = frame.len() - 2;
+        frame[at] ^= 1;
+
+        let (response, ()) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                answer(&mut other, &[wire::SUCCESS]).await;
+            }
+        );
+        assert_eq!(response, [wire::FAILURE]);
+        assert!(session.binds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_that_goes_away_ends_the_wait_for_the_other_agent() {
+        let (agent, mut session, mut other) = relaying(true);
+        let key = other_key();
+        session.other_keys = vec![key.clone()];
+        let sent = sign_request(&key.blob, b"what is signed");
+        let mut frame = sent.clone();
+        let cancel = CancellationToken::new();
+
+        let (response, ()) = tokio::join!(
+            agent.respond(&mut session, &mut frame, cancel.clone()),
+            async {
+                // The other agent got the request and is asking its user.
+                assert_eq!(received(&mut other).await, sent);
+                cancel.cancel();
+            }
+        );
+        assert_eq!(response, [wire::FAILURE]);
+        assert!(matches!(session.other, Other::Closed));
+        // The other agent sees its client gone, as it would see `ssh` go.
+        assert_eq!(other.read(&mut [0; 1]).await.unwrap(), 0, "closed");
+    }
+
+    #[tokio::test]
+    async fn removing_all_keys_reaches_the_other_agent() {
+        let (agent, mut session, mut other) = relaying(true);
+
+        let mut frame = [wire::REMOVE_ALL_IDENTITIES];
+        let (response, seen) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                let seen = received(&mut other).await;
+                answer(&mut other, &[wire::SUCCESS]).await;
+                seen
+            }
+        );
+        assert_eq!(seen, [wire::REMOVE_ALL_IDENTITIES]);
+        assert_eq!(response, [wire::SUCCESS]);
+    }
+
+    /// As `relaying`, with the user asked about every signature of the
+    /// other agent: the dialog is a script that leaves its text in the
+    /// file `asked` of `dir` and answers with a yes.
+    fn asking(dir: &Path) -> (Arc<Agent>, Session, UnixStream) {
+        let script = dir.join("dialog");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{}/asked'\nexit 0\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        served(Upstream {
+            source: Source::Auto,
+            confirm: Confirm::Always,
+            dialog: Dialog::new(vec![script.to_string_lossy().into_owned()]),
+            ..Upstream::off()
+        })
+    }
+
+    /// The connection of the askpass program, which is this program.
+    fn askpass_session() -> Session {
+        Session {
+            peer_pid: Some(std::process::id()),
+            binds: Vec::new(),
+            other: Other::Closed,
+            other_keys: Vec::new(),
+        }
+    }
+
+    /// What the askpass program sends to get the dialog of a request.
+    fn dialog_request(fingerprint: &str) -> Vec<u8> {
+        let mut message = vec![wire::EXTENSION];
+        wire::put_string(&mut message, askpass::EXTENSION.as_bytes());
+        wire::put_string(&mut message, fingerprint.as_bytes());
+        message
+    }
+
+    /// The answer to it without its header: `found`, then the dialog.
+    fn dialog_reply(response: &[u8]) -> &[u8] {
+        let mut rest = response
+            .strip_prefix(&[wire::EXTENSION_RESPONSE])
+            .expect("an answer to the extension");
+        assert_eq!(
+            wire::take_string(&mut rest),
+            Some(askpass::EXTENSION.as_bytes())
+        );
+        rest
+    }
+
+    fn signature() -> Vec<u8> {
+        let mut signature = vec![wire::SIGN_RESPONSE];
+        wire::put_string(&mut signature, b"a signature");
+        signature
+    }
+
+    /// The other agent asked the user through the askpass of this program,
+    /// with the dialog of the request: nobody is asked a second time.
+    #[tokio::test]
+    async fn request_whose_dialog_the_askpass_took_is_not_asked_about_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, mut session, mut other) = asking(dir.path());
+        let key = other_key();
+        session.other_keys = vec![key.clone()];
+        let mut frame = sign_request(&key.blob, b"what is signed");
+        let fingerprint = key_fingerprint(&key.blob);
+
+        let (response, reply) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                // The other agent is asking: its askpass comes for the dialog.
+                let reply = agent
+                    .respond(
+                        &mut askpass_session(),
+                        &mut dialog_request(&fingerprint),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                answer(&mut other, &signature()).await;
+                reply
+            }
+        );
+        assert_eq!(response, signature());
+        assert!(!dir.path().join("asked").exists(), "asked a second time");
+
+        let mut dialog = match dialog_reply(&reply) {
+            [1, dialog @ ..] => dialog,
+            other => panic!("no dialog in {other:?}"),
+        };
+        let mut text = || String::from_utf8(wire::take_string(&mut dialog).unwrap().to_vec());
+        assert_eq!(text().unwrap(), "SSH key: allow its use");
+        let body = text().unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines[0], "Allow use of key work laptop?");
+        // The question alone: nothing is wrong with a request that is
+        // asked about by the agent that has the key.
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "Who:   process not identified");
+        assert_eq!(lines[3], "What:  signature of arbitrary data, 14 bytes");
+        assert_eq!(lines[4], format!("Key:   work laptop ({fingerprint})"));
+        assert_eq!(lines.len(), 5);
+    }
+
+    /// The other agent signed and its askpass never came: this program
+    /// asks, and says that it had to.
+    #[tokio::test]
+    async fn request_nobody_asked_about_is_asked_about_with_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, mut session, mut other) = asking(dir.path());
+        let key = other_key();
+        session.other_keys = vec![key.clone()];
+        let mut frame = sign_request(&key.blob, b"what is signed");
+
+        let (response, ()) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                answer(&mut other, &signature()).await;
+            }
+        );
+        assert_eq!(response, signature());
+        let asked = std::fs::read_to_string(dir.path().join("asked")).expect("asked");
+        let lines: Vec<&str> = asked.lines().collect();
+        assert_eq!(lines[0], "Allow use of key work laptop?");
+        assert_eq!(
+            lines[1],
+            "DANGER: the agent of this key did not ask yubihelper"
+        );
+        assert!(lines[2].contains("ssh-add -c"), "{}", lines[2]);
+        assert!(lines[2].contains("yubihelper-askpass"), "{}", lines[2]);
+        assert_eq!(lines[3], "");
+    }
+
+    /// Runs a request to the point where the other agent has it, lets
+    /// `intruder` try for its dialog, and returns what the intruder got
+    /// and what the user was asked afterwards.
+    async fn dialog_asked_for_by(mut intruder: Session, bound: bool) -> (Vec<u8>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, mut session, mut other) = asking(dir.path());
+        let key = other_key();
+        session.other_keys = vec![key.clone()];
+        let mut frame = sign_request(&key.blob, b"what is signed");
+        let fingerprint = key_fingerprint(&key.blob);
+
+        let (response, reply) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                if bound {
+                    let bind = agent
+                        .respond(&mut intruder, &mut session_bind(), CancellationToken::new())
+                        .await;
+                    assert_eq!(bind, [wire::SUCCESS]);
+                }
+                let reply = agent
+                    .respond(
+                        &mut intruder,
+                        &mut dialog_request(&fingerprint),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                answer(&mut other, &signature()).await;
+                reply
+            }
+        );
+        assert_eq!(response, signature());
+        let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap_or_default();
+        (reply, asked)
+    }
+
+    /// Taking the dialog of a request is what spares it the question of
+    /// this program. A host that a forwarded agent serves would take the
+    /// dialog of its own request, were it handed out to it.
+    #[tokio::test]
+    async fn dialog_of_a_request_is_not_handed_over_a_connection_ssh_announced_a_session_on() {
+        let (reply, asked) = dialog_asked_for_by(askpass_session(), true).await;
+        assert_eq!(reply, [wire::FAILURE]);
+        assert!(
+            asked.starts_with("Allow use of key work laptop?\nDANGER: "),
+            "{asked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dialog_of_a_request_is_not_handed_to_another_program() {
+        let mut program = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let session = Session {
+            peer_pid: Some(program.id()),
+            ..askpass_session()
+        };
+        let (reply, asked) = dialog_asked_for_by(session, false).await;
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert_eq!(reply, [wire::FAILURE]);
+        assert!(
+            asked.starts_with("Allow use of key work laptop?\nDANGER: "),
+            "{asked}"
+        );
+
+        // Nor to one that cannot be told at all.
+        let session = Session {
+            peer_pid: None,
+            ..askpass_session()
+        };
+        let (reply, _) = dialog_asked_for_by(session, false).await;
+        assert_eq!(reply, [wire::FAILURE]);
+    }
+
+    /// A question about a key no request waits for is about a program that
+    /// went to the other agent itself.
+    #[tokio::test]
+    async fn askpass_is_told_when_no_request_waits_for_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, mut session, mut other) = asking(dir.path());
+        let key = other_key();
+        session.other_keys = vec![key.clone()];
+        let fingerprint = key_fingerprint(&key.blob);
+        let ask = |agent: Arc<Agent>, fingerprint: String| async move {
+            agent
+                .respond(
+                    &mut askpass_session(),
+                    &mut dialog_request(&fingerprint),
+                    CancellationToken::new(),
+                )
+                .await
+        };
+
+        // Before any request.
+        let reply = ask(agent.clone(), fingerprint.clone()).await;
+        assert_eq!(dialog_reply(&reply), [0]);
+
+        let mut frame = sign_request(&key.blob, b"what is signed");
+        let (_, reply) = tokio::join!(
+            agent.respond(&mut session, &mut frame, CancellationToken::new()),
+            async {
+                received(&mut other).await;
+                // While a request waits, but for another key.
+                let reply = ask(agent.clone(), "SHA256:another".to_string()).await;
+                answer(&mut other, &signature()).await;
+                reply
+            }
+        );
+        assert_eq!(dialog_reply(&reply), [0]);
+
+        // After the request got its answer.
+        let reply = ask(agent.clone(), fingerprint).await;
+        assert_eq!(dialog_reply(&reply), [0]);
+    }
+
+    #[test]
+    fn key_of_the_other_agent_is_called_by_its_comment_or_its_kind() {
+        assert_eq!(key_name(&other_key()), "work laptop");
+        let unnamed = Identity {
+            comment: "  ".to_string(),
+            ..other_key()
+        };
+        assert_eq!(key_name(&unnamed), "ssh-ed25519");
+    }
+
+    /// The fingerprint the question shows is the one `ssh-add -l` and
+    /// `ssh-keygen -l` show.
+    #[test]
+    fn fingerprint_of_a_key_of_the_other_agent_is_the_one_openssh_shows() {
+        let key = ssh_key::PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti",
+        )
+        .unwrap();
+        assert_eq!(
+            key_fingerprint(&key_blob(key.key_data()).unwrap()),
+            key.fingerprint(HashAlg::Sha256).to_string()
+        );
+    }
 
     #[test]
     fn only_the_owner_and_root_may_connect() {

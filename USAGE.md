@@ -1,7 +1,7 @@
 # Using yubihelper
 
-Options of the agent, the configuration file, marks, languages and
-limitations. For installing see the [README](README.md).
+Options of the agent, keys of another agent, the configuration file, marks,
+languages and limitations. For installing see the [README](README.md).
 
 ## Running the agent
 
@@ -59,6 +59,143 @@ PIN and read the slots again; do that after changing keys or the PIN with
 another tool. A remembered PIN that is no longer right costs one PIN retry.
 A PIN typed for a signature that is still waiting for the touch at that
 moment is not remembered either.
+
+## Keys of another agent
+
+`ssh` talks to one agent. The keys you have in another one, `ssh-agent` or
+the agent of the desktop, are not lost behind yubihelper: what is not about
+the YubiKey is passed on to that agent.
+
+| A client asks for | What happens |
+|---|---|
+| the list of keys (`ssh-add -l`, every `ssh`) | The keys of the YubiKey, then those of the other agent. A key both have is listed once and is the YubiKey's. With no YubiKey connected, the keys of the other agent alone. |
+| a signature with a key of the YubiKey | The touch dialog, as without another agent. |
+| a signature with a key of the other agent | The other agent signs, yubihelper asks you, and the client gets the signature after "OK". |
+| `ssh-add KEY`, `ssh-add -d`, `ssh-add -x` and the like | Passed on as they are: the key is added to the other agent. yubihelper keeps no private keys. With no other agent these are refused. |
+| `ssh-add -D` | yubihelper forgets the PIN, the other agent removes its keys. |
+
+A key limited to certain hosts with `ssh-add -h` works through yubihelper:
+what `ssh` announces about its session is passed on as well.
+
+### Which agent it is
+
+Unless the configuration names a socket, the agent is looked for anew for
+each client, in this order:
+
+1. `SSH_AUTH_SOCK` as the asking program was started with it, then its
+   parent, and so on up. A shell that has run `eval $(yubihelper agent)` was
+   itself started with the agent of the session; that is the one found.
+2. `SSH_AUTH_SOCK` as yubihelper itself was started with it.
+3. On Linux `$XDG_RUNTIME_DIR/gcr/ssh`, `$XDG_RUNTIME_DIR/keyring/ssh` and
+   `$XDG_RUNTIME_DIR/openssh_agent`; on macOS what
+   `launchctl getenv SSH_AUTH_SOCK` prints.
+
+The first one that accepts a connection is used. The socket of yubihelper
+itself and an agent of another user are skipped. So it does not matter
+whether yubihelper is started before or after the other agent, from a shell
+or as a service. With `-d` the log names the agent each client got.
+
+A program started where `SSH_AUTH_SOCK` already names yubihelper, in `tmux`
+or in a desktop session that exports it, is found an agent by steps 2 and 3
+only. Name the socket in `[upstream]` when they find the wrong one.
+
+### The question
+
+A key of another agent needs no touch, so its use is asked about: who asks,
+where the login goes, the name and the fingerprint of the key, "OK" and
+"Cancel". Enter is "OK", Esc is "Cancel". "OK" takes no answer in the first
+half second, so that a key pressed for the terminal a moment earlier does
+not answer the dialog. A question that could not be put on screen is
+answered with a refusal. `unknown-data` and `host-mismatch` of `[policy]`
+hold for these keys too, before the other agent is asked for anything.
+
+Under the question a large red line says that the agent of the key did not
+ask yubihelper, and what to do about it: the next section. It is there
+because of what this question is not, see below.
+
+`confirm` in `[upstream]` says when to ask:
+
+| Value | The question is asked |
+|---|---|
+| `always` | for every signature. Default. |
+| `forwarded` | when the request came through a forwarded agent, that is, from another host. |
+| `never` | never. The request is still logged. |
+
+What the question is not:
+
+- It is answered with a click. A touch cannot be made by a program, a click
+  can.
+- It is asked about what comes through yubihelper. A program of yours that
+  connects to the other agent itself gets its signature without it. What
+  stops that program is a question of the agent that has the key.
+- `forwarded` relies on `ssh` announcing that it forwards the agent, which
+  OpenSSH does since 8.9. A host reached with an older client is not told
+  from a program on this machine.
+- The other agent sees yubihelper as its client, not `ssh`.
+
+### A key its own agent asks about
+
+`ssh-agent` asks before each use of a key added with `ssh-add -c`, whoever
+wants the signature, by running the program `SSH_ASKPASS` names. With
+yubihelper as that program the question is the one above, asked once, and
+nothing gets a signature past it.
+
+**1. Give the program its second name.** `SSH_ASKPASS` takes a path and no
+arguments; yubihelper is an askpass when it is run as `yubihelper-askpass`:
+
+```sh
+ln -s "$(command -v yubihelper)" ~/.local/bin/yubihelper-askpass
+```
+
+**2. Name it to the other agent**, which reads `SSH_ASKPASS` from its own
+environment when it starts. For the user service of OpenSSH, with
+`systemctl --user edit ssh-agent.service`:
+
+```
+[Service]
+Environment=SSH_ASKPASS=%h/.local/bin/yubihelper-askpass
+Environment=SSH_ASKPASS_REQUIRE=force
+```
+
+and `systemctl --user restart ssh-agent.service`, which empties that agent.
+For an agent started by hand, the same two variables in front of
+`ssh-agent`. The dialog appears on the display the agent's environment
+names (`WAYLAND_DISPLAY` or `DISPLAY`); an agent started outside the
+graphical session has none, and its question is answered with a refusal.
+
+**3. Add the keys with `ssh-add -c`.** `AddKeysToAgent confirm` in
+`ssh_config` does that for a key at its first use.
+
+What is shown then:
+
+| The signature is asked for | Dialog |
+|---|---|
+| through yubihelper, with a key added with `-c` | One, when the other agent asks: the question with who asks and where the login goes. yubihelper does not ask again. |
+| of the other agent directly, with a key added with `-c` | One, with a red line: the key is used directly, not through yubihelper. Only the key is known; "Cancel" unless you know what asks. |
+| through yubihelper, with a key added without `-c` | The question of yubihelper, with the red line that the agent of the key did not ask. |
+
+Whatever else that agent asks through its askpass, the PIN of a security
+key or a notice to touch one, is shown in the agent's own words.
+
+Good to know:
+
+- `yubihelper-askpass` looks for yubihelper at the socket the configuration
+  file names, or the default one. An agent started with `-a` or `--config`
+  is not found: the question is then shown in the words of the other agent
+  and asked a second time by yubihelper.
+- yubihelper tells its askpass by the file it runs. After the binary is
+  replaced, restart the agent, or it takes the new file for another program.
+- `ssh-agent` tells its askpass the key and nothing about who wants the
+  signature. yubihelper shows the oldest request it has passed on for that
+  key. A program that asks the other agent directly at the very moment your
+  `ssh` does can come first: its question is then shown with the facts of
+  your request, and the question about yours follows with the red line. Two
+  dialogs for one `ssh` mean that something else asked as well.
+- While `ssh-agent` waits for the answer it serves nobody else. Its keys are
+  missing from the list of a client that asks meanwhile.
+- An agent that asks in a way of its own, not through `SSH_ASKPASS`, is not
+  seen asking: yubihelper asks as well, with the red line. `confirm =
+  "forwarded"` or `"never"` leaves the one question of that agent.
 
 ## Icon
 
@@ -151,6 +288,11 @@ resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 [policy]
 # Requests that are refused, not signed with a warning in the dialog.
 refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch"
+
+[upstream]
+# The agent that has the keys that are not on the YubiKey.
+socket = "auto"          # default: look for it; a path; or "none": no other agent
+confirm = "always"       # default; also: "forwarded", "never"
 ```
 
 What `refuse` can list:
@@ -180,7 +322,7 @@ failed: no dialog is wanted, and none is required.
 - RSA 1024/2048 and ECDSA P-256/P-384 keys. RSA 3072/4096 and Ed25519 are not
   supported by the `yubikey` crate this is built on.
 - RSA signatures are `rsa-sha2-256` and `rsa-sha2-512` only, no SHA-1.
-- SSH user certificates are not offered.
+- SSH user certificates for the keys of the YubiKey are not offered.
 - YubiKey 5 or newer: the serial number is read with a command older
   firmware does not have.
 - The built-in dialogs are ordinary windows. Unlike `pinentry-gnome3`, whose

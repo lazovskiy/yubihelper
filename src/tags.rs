@@ -14,15 +14,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::peer::ProcessId;
+use crate::wire::{self, take_string};
 
 /// Name of the agent protocol extension that issues a mark.
 pub const EXTENSION: &str = "tag@yubihelper";
 /// The agent extension that tells the process id of the agent: `uint32 pid`.
 pub const PID_EXTENSION: &str = "pid@yubihelper";
-
-/// Agent protocol message numbers.
-const AGENTC_EXTENSION: u8 = 27;
-const AGENT_EXTENSION_RESPONSE: u8 = 29;
 
 /// Emoji that are one character each, look unlike each other also in one
 /// colour, and that terminals have shown for years.
@@ -38,6 +35,9 @@ const MARK_LEN: usize = 3;
 
 /// Marks kept at once; `ssh` processes of one user at a time are far fewer.
 const MAX_MARKS: usize = 256;
+
+/// The answers about marks are a few bytes.
+const MAX_ANSWER_LEN: usize = 1024;
 
 /// How long the helper waits for the agent before giving up quietly.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -125,16 +125,9 @@ pub fn encode_reply(mark: &str, fresh: bool) -> Vec<u8> {
     out
 }
 
-fn take_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (len, rest) = input.split_first_chunk::<4>()?;
-    let (value, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
-    *input = rest;
-    Some(value)
-}
-
 /// Asks the agent listening on `socket` for the mark of the calling program.
 pub fn request(socket: &Path) -> io::Result<(String, bool)> {
-    let answer = ask(UnixStream::connect(socket)?, EXTENSION)?;
+    let answer = ask(UnixStream::connect(socket)?, EXTENSION, &[], MAX_ANSWER_LEN)?;
     let mut rest = answer.as_slice();
     let mark = take_string(&mut rest).ok_or_else(malformed)?;
     let mark = std::str::from_utf8(mark).map_err(|_| malformed())?;
@@ -147,7 +140,10 @@ pub fn request(socket: &Path) -> io::Result<(String, bool)> {
 /// Asks the agent listening on `socket` for its process id. An agent that
 /// is not this program does not know the question, which is an error here.
 pub fn agent_pid(socket: UnixStream) -> io::Result<u32> {
-    match ask(socket, PID_EXTENSION)?.as_slice().try_into() {
+    match ask(socket, PID_EXTENSION, &[], MAX_ANSWER_LEN)?
+        .as_slice()
+        .try_into()
+    {
         Ok(pid) => Ok(u32::from_be_bytes(pid)),
         Err(_) => Err(malformed()),
     }
@@ -157,29 +153,35 @@ fn malformed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unexpected answer")
 }
 
-/// Sends an extension request without a body and returns the body of the
-/// answer.
-fn ask(mut stream: UnixStream, extension: &str) -> io::Result<Vec<u8>> {
+/// Sends an extension request and returns the body of the answer, which
+/// is to be no longer than `max_len` with its header.
+pub(crate) fn ask(
+    mut stream: UnixStream,
+    extension: &str,
+    body: &[u8],
+    max_len: usize,
+) -> io::Result<Vec<u8>> {
     stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
 
-    let mut message = vec![AGENTC_EXTENSION];
+    let mut message = vec![wire::EXTENSION];
     message.extend_from_slice(&(extension.len() as u32).to_be_bytes());
     message.extend_from_slice(extension.as_bytes());
+    message.extend_from_slice(body);
     stream.write_all(&(message.len() as u32).to_be_bytes())?;
     stream.write_all(&message)?;
 
     let mut len = [0u8; 4];
     stream.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > 1024 {
+    if len > max_len {
         return Err(malformed());
     }
     let mut answer = vec![0u8; len];
     stream.read_exact(&mut answer)?;
 
     let mut rest = match answer.split_first() {
-        Some((&AGENT_EXTENSION_RESPONSE, rest)) => rest,
+        Some((&wire::EXTENSION_RESPONSE, rest)) => rest,
         _ => return Err(malformed()),
     };
     if take_string(&mut rest) != Some(extension.as_bytes()) {

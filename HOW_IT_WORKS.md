@@ -6,7 +6,7 @@ does not. For installing and everyday use see the [README](README.md).
 ## A request, step by step
 
 - The agent talks to the PIV applet directly over PC/SC. `ssh-agent` and
-  `libykcs11` are not involved.
+  `libykcs11` are not involved in a signature of the YubiKey.
 - "Who" is the process on the other end of the agent socket and its parents.
 - "Where" comes from the data being signed and from the `session-bind@openssh.com`
   message, not from the command line: the signature is only valid for that
@@ -37,6 +37,36 @@ does not. For installing and everyday use see the [README](README.md).
   dismissed, or the client goes away (Ctrl-C in `ssh`). In the last two cases
   the client is refused at once.
 
+What is not about the YubiKey goes to [another
+agent](USAGE.md#keys-of-another-agent):
+
+- A message is told by its first byte. One that is not for this agent is
+  not decoded: it is written to the other agent from the buffer it arrived
+  in, and that buffer is wiped. A private key on its way from `ssh-add` is
+  such a message.
+- Each client has a connection of its own to the other agent, opened when
+  the client first asks for something that needs it. The other agent keeps
+  what a client announced, the session of an `ssh`, with the connection.
+- The list of keys and a session announcement are given two seconds. An
+  agent that does not answer in that time is left out for that client, and
+  the keys of the YubiKey are listed without it.
+- A signature with a key of the other agent is asked of that agent first
+  and waited for without a limit: it may be asking its user. The question
+  of yubihelper comes after, and the signature is handed out on "OK" and
+  thrown away otherwise. A client that goes away closes its connection to
+  the other agent.
+- While the other agent works on a request, yubihelper keeps the dialog of
+  that request by the fingerprint of the key. `ssh-agent` that asks about
+  the key runs `yubihelper-askpass`, which gets the dialog from yubihelper
+  with the `askpass@yubihelper` message and shows it. A request whose dialog
+  was taken this way is not asked about a second time: the other agent
+  signed, so the answer was a yes. A question about a key no request waits
+  for is about a program that went to the other agent directly.
+- The dialog of a request is handed to a process that runs the very file
+  yubihelper runs, and not over a connection on which `ssh` has announced a
+  session. A host that a forwarded agent serves cannot take the dialog of
+  its own request and so have nobody asked.
+
 Read the dialog before touching. If the key blinks and there is no dialog, do
 not touch it: something is using the key behind the agent's back.
 
@@ -54,7 +84,10 @@ What the agent sees to, whatever asks it:
 - A signature for which the touch dialog was due and could not be shown is
   not handed out, unless the [policy](USAGE.md#configuration) is changed.
 - What the client sends, command lines and user names included, cannot add
-  lines to the dialog or push its text off the screen.
+  lines to the dialog or push its text off the screen. Neither can the name
+  a key of another agent was added with.
+- No private key is kept by the agent. The keys of another agent stay with
+  that agent.
 
 What it does not see to:
 
@@ -74,6 +107,20 @@ What it does not see to:
 - Malware that already runs as you can ask for signatures at the moment you
   expect a dialog. [Marks](USAGE.md#marks-which-ssh-is-the-dialog-for) make that
   harder, not impossible.
+- **A key of another agent is that agent's to guard.** It needs no touch,
+  the question about it is answered with a click, and the question is asked
+  only about what comes through yubihelper: a program of yours can connect
+  to the other agent itself. What holds for every client is a limit the
+  other agent enforces, such as `ssh-add -c`.
+- **The question of the other agent is about a key, not about a request.**
+  yubihelper shows the facts of the request it passed on for that key. It
+  cannot prove that this is the request the other agent is asking about: a
+  program that asks that agent directly just before your `ssh` gets its
+  question shown with the facts of yours. The question about yours follows,
+  marked as one for a key used directly.
+- A program of yours can run `yubihelper-askpass` itself and so take the
+  dialog of its own request to a key added without `-c`: it is the same
+  program that can go to the other agent directly.
 
 ## Cancelling a touch wait
 

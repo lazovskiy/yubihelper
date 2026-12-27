@@ -63,7 +63,11 @@ built-in dialogs without a window; with `YKH_SNAPSHOT_DIR=<dir>` it also
 draws them to PNG files. `tests/process.rs` starts the real binary and checks
 what the kernel lets its parent do to it. `tests/cli.rs` starts it the way `ssh-agent` is
 started: in the background, through `eval` in a shell, with `-k`, and around a
-command. The commands sent to the card are checked byte by byte against a
+command. `tests/upstream.rs` puts the agent in front of a real `ssh-agent`
+that holds software keys. `tests/askpass.rs` has that `ssh-agent` ask about a
+key added with `ssh-add -c`, through a script that hands the question to the
+test, and starts the real binary as `yubihelper-askpass` where no dialog can
+be shown. The commands sent to the card are checked byte by byte against a
 scripted card in `src/token/card.rs`. Nothing in the test suite touches a
 YubiKey: the PC/SC connection and `probe` are only exercised by hand.
 

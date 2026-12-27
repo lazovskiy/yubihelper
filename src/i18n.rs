@@ -94,11 +94,26 @@ pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
 pub struct Texts {
     pub title_touch: &'static str,
     pub title_pin: &'static str,
+    pub title_confirm: &'static str,
     pub touch_heading: &'static str,
+    /// `{key}`.
+    pub confirm_heading: &'static str,
     /// `{secs}`.
     pub touch_timeout: &'static str,
     /// Starts a line that must stand out.
     pub warning: &'static str,
+    /// Starts a line about the request as a whole that must not be read
+    /// past: the dialog draws it large and red.
+    pub alert: &'static str,
+    /// Title of what an agent asks through `yubihelper-askpass` and that
+    /// is not about the use of a key.
+    pub title_askpass: &'static str,
+    /// Follows `alert`: the agent that has the key signed without asking.
+    pub alert_not_asked: &'static str,
+    /// What to do about `alert_not_asked`.
+    pub advice_askpass: &'static str,
+    /// Follows `alert`: the request did not come through this agent.
+    pub alert_direct: &'static str,
     pub mark: &'static str,
     pub mark_missing: &'static str,
     pub who: &'static str,
@@ -141,13 +156,20 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 34] {
+    pub fn all(&self) -> [&'static str; 41] {
         [
             self.title_touch,
             self.title_pin,
+            self.title_confirm,
             self.touch_heading,
+            self.confirm_heading,
             self.touch_timeout,
             self.warning,
+            self.alert,
+            self.title_askpass,
+            self.alert_not_asked,
+            self.advice_askpass,
+            self.alert_direct,
             self.mark,
             self.mark_missing,
             self.who,
@@ -184,9 +206,16 @@ impl Texts {
 static EN: Texts = Texts {
     title_touch: "YubiKey: touch the key",
     title_pin: "YubiKey: PIN",
+    title_confirm: "SSH key: allow its use",
     touch_heading: "Touch the key to allow the signature.",
+    confirm_heading: "Allow use of key {key}?",
     touch_timeout: "About {secs} s to touch. After \"Cancel\" the key stays busy until that time runs out.",
     warning: "WARNING",
+    alert: "DANGER",
+    title_askpass: "SSH agent: a question",
+    alert_not_asked: "the agent of this key did not ask yubihelper",
+    advice_askpass: "Add the key with ssh-add -c and give its agent yubihelper-askpass as SSH_ASKPASS: then no program gets a signature without this question.",
+    alert_direct: "this key is used directly, not through yubihelper",
     mark: "Mark:  ",
     mark_missing: "none — the request is not from an ssh that showed a mark in the terminal",
     who: "Who:   ",
@@ -221,9 +250,16 @@ static EN: Texts = Texts {
 static RU: Texts = Texts {
     title_touch: "YubiKey: коснись ключа",
     title_pin: "YubiKey: PIN",
+    title_confirm: "SSH-ключ: разрешить использование",
     touch_heading: "Коснись ключа, чтобы разрешить подпись.",
+    confirm_heading: "Разрешить использовать ключ {key}?",
     touch_timeout: "На касание около {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
     warning: "ВНИМАНИЕ",
+    alert: "ОПАСНО",
+    title_askpass: "SSH-агент: вопрос",
+    alert_not_asked: "агент этого ключа не спрашивал yubihelper",
+    advice_askpass: "Добавьте ключ через ssh-add -c и задайте его агенту yubihelper-askpass в SSH_ASKPASS: тогда без этого вопроса подпись не получит ни одна программа.",
+    alert_direct: "ключом пользуются напрямую, в обход yubihelper",
     mark: "Метка: ",
     mark_missing: "нет — запрос не от ssh, показавшего метку в терминале",
     who: "Кто:  ",
@@ -258,9 +294,16 @@ static RU: Texts = Texts {
 static FI: Texts = Texts {
     title_touch: "YubiKey: kosketa avainta",
     title_pin: "YubiKey: PIN",
+    title_confirm: "SSH-avain: salli käyttö",
     touch_heading: "Kosketa avainta salliaksesi allekirjoituksen.",
+    confirm_heading: "Sallitaanko avaimen {key} käyttö?",
     touch_timeout: "Kosketukseen on aikaa noin {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
     warning: "VAROITUS",
+    alert: "VAARA",
+    title_askpass: "SSH-agentti: kysymys",
+    alert_not_asked: "tämän avaimen agentti ei kysynyt yubihelperiltä",
+    advice_askpass: "Lisää avain komennolla ssh-add -c ja anna sen agentille yubihelper-askpass muuttujassa SSH_ASKPASS: silloin mikään ohjelma ei saa allekirjoitusta ilman tätä kysymystä.",
+    alert_direct: "avainta käytetään suoraan, yubihelperin ohi",
     mark: "Merkki: ",
     mark_missing: "ei ole — pyyntö ei tule ssh:lta, joka näytti merkin päätteessä",
     who: "Kuka:   ",
@@ -407,6 +450,26 @@ mod tests {
                 assert_eq!(label.chars().count(), width, "{lang:?}: {label:?}");
                 assert!(label.ends_with(' '), "{lang:?}: {label:?}");
             }
+        }
+    }
+
+    /// The dialog tells an alert by the word its line starts with, whatever
+    /// the language of the process that draws it: no other text may start
+    /// with one, and a line that only warns must not be taken for an alert.
+    #[test]
+    fn alert_words_start_no_other_text() {
+        for lang in Lang::ALL {
+            let texts = lang.texts();
+            for text in texts.all() {
+                for other in Lang::ALL {
+                    let word = other.texts().alert;
+                    assert!(
+                        text == word || !text.starts_with(word),
+                        "{lang:?}: {text:?}"
+                    );
+                }
+            }
+            assert!(!texts.alert.contains(texts.warning), "{lang:?}");
         }
     }
 
