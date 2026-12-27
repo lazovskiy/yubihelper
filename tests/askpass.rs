@@ -518,6 +518,128 @@ mod program {
         }
     }
 
+    /// A program named `systemctl` that answers as the manager of a session
+    /// with the given variables does, and writes down how it was asked.
+    /// Returns the `PATH` it comes first in.
+    fn session_manager(dir: &Path, environment: &str) -> std::ffi::OsString {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat <<'END'\n{environment}\nEND\n",
+            dir.join("asked").display()
+        );
+        let program = bin.join("systemctl");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = std::ffi::OsString::from(bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        path
+    }
+
+    /// What the session manager was asked, one line a time.
+    fn asked(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("asked"))
+            .map(|asked| asked.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// An agent of the session is started before the desktop and has no
+    /// display to give its askpass; the session manager is told of the
+    /// display later. The dialog has to go where the manager says.
+    #[test]
+    fn dialog_goes_to_the_display_the_session_manager_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // A Wayland display is a socket of that name in the runtime
+        // directory.
+        let display =
+            std::os::unix::net::UnixListener::bind(dir.path().join("wayland-of-test")).unwrap();
+        display.set_nonblocking(true).unwrap();
+        let path = session_manager(
+            dir.path(),
+            "LANG=C\nWAYLAND_DISPLAY=wayland-of-test\nHOME=/home/user",
+        );
+        let mut program = askpass(dir.path())
+            .env("PATH", path)
+            .env("SSH_ASKPASS_PROMPT", "confirm")
+            .arg("Allow use of key work laptop?\nKey fingerprint SHA256:abc.")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let connected = loop {
+            match display.accept() {
+                Ok(_) => break true,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break false,
+            }
+        };
+        // Nothing answers there: the dialog is not shown, and that is a no.
+        drop(display);
+        let status = program.wait().unwrap();
+        assert!(connected, "the dialog did not go to the display");
+        assert_eq!(asked(dir.path()), ["--user show-environment"]);
+        assert_ne!(status.code(), Some(0));
+    }
+
+    /// The display an agent does name is the one it was started on: the
+    /// session manager is not asked for another.
+    #[test]
+    fn display_its_agent_names_is_the_one_the_dialog_goes_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let named =
+            std::os::unix::net::UnixListener::bind(dir.path().join("wayland-of-agent")).unwrap();
+        named.set_nonblocking(true).unwrap();
+        let path = session_manager(dir.path(), "WAYLAND_DISPLAY=wayland-of-session");
+        let mut program = askpass(dir.path())
+            .env("PATH", path)
+            .env("WAYLAND_DISPLAY", "wayland-of-agent")
+            .env("SSH_ASKPASS_PROMPT", "confirm")
+            .arg("Allow use of key work laptop?\nKey fingerprint SHA256:abc.")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let connected = loop {
+            match named.accept() {
+                Ok(_) => break true,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break false,
+            }
+        };
+        drop(named);
+        let status = program.wait().unwrap();
+        assert!(
+            connected,
+            "the dialog did not go to the display of the agent"
+        );
+        assert_eq!(asked(dir.path()), [] as [&str; 0]);
+        assert_ne!(status.code(), Some(0));
+    }
+
+    /// A session manager that knows no display, or that cannot be asked,
+    /// leaves the question as it was: nobody saw it, and that is a no.
+    #[test]
+    fn question_is_answered_with_a_no_when_the_session_has_no_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_manager(dir.path(), "LANG=C\nHOME=/home/user");
+        let output = askpass(dir.path())
+            .env("PATH", path)
+            .env("SSH_ASKPASS_PROMPT", "confirm")
+            .arg("Allow use of key work laptop?\nKey fingerprint SHA256:abc.")
+            .output()
+            .unwrap();
+        assert_eq!(asked(dir.path()), ["--user show-environment"]);
+        assert_eq!(output.status.code(), Some(3), "{}", text(&output));
+        assert!(output.stdout.is_empty(), "{}", text(&output));
+    }
+
     /// The name is what makes the program an askpass: under its own name
     /// the same words are a command line it does not know.
     #[test]
