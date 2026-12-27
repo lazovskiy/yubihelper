@@ -804,7 +804,7 @@ impl Agent {
     /// Lets an abandoned signature come to its end by itself.
     ///
     /// Nothing can interrupt a key that is waiting for a touch (see
-    /// "Cancelling a touch wait" in README.md). The device stays reserved
+    /// "Cancelling a touch wait" in HOW_IT_WORKS.md). The device stays reserved
     /// until the operation returns on its own, and whatever it returns goes
     /// nowhere.
     fn leave_to_finish(
