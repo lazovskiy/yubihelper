@@ -633,3 +633,214 @@ fn desktop_entry_installs_and_removes_the_icon() {
     // Nothing to remove is not an error.
     run(&["desktop-entry", "--remove"]);
 }
+
+/// The three lines `ssh-agent` prints, for the agent `pid` of `place`.
+fn usual_start_commands(place: &Place, pid: u32) -> String {
+    format!(
+        "SSH_AUTH_SOCK={}; export SSH_AUTH_SOCK;\n\
+         SSH_AGENT_PID={pid}; export SSH_AGENT_PID;\n\
+         echo Agent pid {pid};\n",
+        place.socket().display()
+    )
+}
+
+/// A shell that used another agent until now is told to keep it in a
+/// variable of its own: the one place the programs it starts can learn of
+/// an agent the shell itself was not started with.
+#[test]
+fn start_commands_keep_the_agent_the_shell_used_until_now() {
+    let mut place = Place::new();
+    let other = "/tmp/ssh-XXXXuWt5Qm/agent.4242";
+    let keeping = format!("YKH_OTHER_AGENT={other}; export YKH_OTHER_AGENT;\n");
+
+    let first = place
+        .agent(&[])
+        .env("SSH_AUTH_SOCK", other)
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let pid = announced_pid(text(&first.stdout));
+    place.agents.push(pid);
+    let usual = usual_start_commands(&place, pid);
+    assert_eq!(text(&first.stdout), format!("{usual}{keeping}"));
+
+    // The next shell that asks gets the agent that runs and keeps its own.
+    let next = place
+        .agent(&[])
+        .env("SSH_AUTH_SOCK", "/run/user/1000/gcr/ssh")
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&next.stdout),
+        format!("{usual}YKH_OTHER_AGENT=/run/user/1000/gcr/ssh; export YKH_OTHER_AGENT;\n")
+    );
+    let csh = place
+        .agent(&["-c"])
+        .env("SSH_AUTH_SOCK", other)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&csh.stdout),
+        format!(
+            "setenv SSH_AUTH_SOCK {};\nsetenv SSH_AGENT_PID {pid};\necho Agent pid {pid};\n\
+             setenv YKH_OTHER_AGENT {other};\n",
+            place.socket().display()
+        )
+    );
+
+    // A shell that already uses this agent has nothing new to keep, and
+    // what it has kept before is not touched; neither has a shell whose
+    // variable names no place that holds anywhere else.
+    for named in [place.socket().to_str().unwrap(), "agent.sock", ""] {
+        let again = place
+            .agent(&[])
+            .env("SSH_AUTH_SOCK", named)
+            .env("YKH_OTHER_AGENT", other)
+            .output()
+            .unwrap();
+        assert_eq!(text(&again.stdout), usual, "{named:?}");
+    }
+}
+
+#[test]
+fn command_is_told_of_the_agent_it_would_have_used() {
+    let mut place = Place::new();
+    let other = "/tmp/ssh-XXXXuWt5Qm/agent.4242";
+    let script = r#"echo "$YKH_OTHER_AGENT""#;
+    let told = |place: &Place| {
+        let output = place
+            .agent(&["sh", "-c", script])
+            .env("SSH_AUTH_SOCK", other)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stdout).to_owned()
+    };
+
+    // With an agent of its own, which ends with the command.
+    assert_eq!(told(&place), format!("{other}\n"));
+    wait_until("the agent outlived its command", || {
+        !place.socket().exists()
+    });
+    // With the agent that is already running.
+    started(&mut place, &[]);
+    assert_eq!(told(&place), format!("{other}\n"));
+
+    // Started where this agent is the one in use already: what the shell
+    // has kept is passed on as it is.
+    let output = place
+        .agent(&["sh", "-c", script])
+        .env("SSH_AUTH_SOCK", place.socket())
+        .env("YKH_OTHER_AGENT", "/run/kept.sock")
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stdout), "/run/kept.sock\n");
+}
+
+/// An `ssh-agent` with one key in it, stopped when the test is over.
+struct SshAgent {
+    process: std::process::Child,
+    socket: PathBuf,
+    /// The public key line of its key.
+    key: String,
+}
+
+impl SshAgent {
+    fn start(dir: &Path, name: &str) -> Self {
+        let socket = dir.join(format!("{name}.sock"));
+        let process = Command::new("ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("starting ssh-agent");
+        wait_until("ssh-agent does not listen", || socket.exists());
+        let key = dir.join(name);
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        let added = Command::new("ssh-add")
+            .arg(&key)
+            .env("SSH_AUTH_SOCK", &socket)
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{}", text(&added.stderr));
+        let key = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        Self {
+            process,
+            socket,
+            key: key.trim().to_owned(),
+        }
+    }
+}
+
+impl Drop for SshAgent {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A shell profile that starts an agent of its own and then this one:
+///
+/// ```sh
+/// eval $(keychain --eval -q)
+/// eval $(yubihelper agent)
+/// ```
+///
+/// The terminal started the shell with the agent of the desktop. The keys
+/// the user has put into the agent of the profile are the ones `ssh` used
+/// to get in such a shell, and the ones it gets through this agent.
+#[test]
+fn keys_of_an_agent_started_from_the_profile_are_offered() {
+    let mut place = Place::new();
+    let desktop = SshAgent::start(place.dir.path(), "desktop");
+    let profile = SshAgent::start(place.dir.path(), "profile");
+    let script = r#"
+        SSH_AUTH_SOCK="$PROFILE"; export SSH_AUTH_SOCK
+        eval $("$BIN" --config "$CONFIG" agent -a "$SOCK") > /dev/null || exit 1
+        echo "pid=$SSH_AGENT_PID"
+        echo "sock=$SSH_AUTH_SOCK"
+        echo "kept=$YKH_OTHER_AGENT"
+        ssh-add -L
+        true
+    "#;
+    let output = Command::new("sh")
+        .args(["-c", script])
+        .env("BIN", BIN)
+        .env("CONFIG", place.dir.path().join("config.toml"))
+        .env("SOCK", place.socket())
+        .env("PROFILE", &profile.socket)
+        .env("SHELL", "/bin/sh")
+        .env("SSH_AUTH_SOCK", &desktop.socket)
+        // No agent of a real desktop is to be found, or woken up.
+        .env("XDG_RUNTIME_DIR", place.dir.path())
+        .env_remove("SSH_AGENT_PID")
+        .env_remove("YKH_OTHER_AGENT")
+        .output()
+        .unwrap();
+    let stdout = text(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let pid = lines
+        .first()
+        .and_then(|line| line.strip_prefix("pid="))
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or_else(|| panic!("no agent pid in {stdout:?} {}", text(&output.stderr)));
+    place.agents.push(pid);
+    assert_eq!(
+        lines[1..3],
+        [
+            &format!("sock={}", place.socket().display()),
+            &format!("kept={}", profile.socket.display()),
+        ]
+    );
+    let listed = &lines[3..];
+    assert!(listed.contains(&profile.key.as_str()), "{listed:?}");
+    assert!(!listed.contains(&desktop.key.as_str()), "{listed:?}");
+}

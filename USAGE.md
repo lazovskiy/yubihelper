@@ -12,7 +12,10 @@ eval $(yubihelper agent)    # listens on $XDG_RUNTIME_DIR/yubihelper/agent.sock
 
 `yubihelper agent` is started the way `ssh-agent` is: it goes to the
 background and prints the shell commands that set `SSH_AUTH_SOCK` and
-`SSH_AGENT_PID`.
+`SSH_AGENT_PID`. Where `SSH_AUTH_SOCK` named another agent until then, one
+more command keeps that agent in `YKH_OTHER_AGENT`: this is how its keys are
+found, see [Which agent it is](#which-agent-it-is). `-k` leaves that
+variable as it is.
 
 | Option | Meaning |
 |---|---|
@@ -82,10 +85,11 @@ what `ssh` announces about its session is passed on as well.
 Unless the configuration names a socket, the agent is looked for anew for
 each client, in this order:
 
-1. `SSH_AUTH_SOCK` as the asking program was started with it, then its
-   parent, and so on up. A shell that has run `eval $(yubihelper agent)` was
-   itself started with the agent of the session; that is the one found.
-2. `SSH_AUTH_SOCK` as yubihelper itself was started with it.
+1. The asking program, then its parent, and so on up. For each of them:
+   `SSH_AUTH_SOCK` as it was started with it, then `YKH_OTHER_AGENT` as it
+   was started with it.
+2. `SSH_AUTH_SOCK`, then `YKH_OTHER_AGENT`, as yubihelper itself was started
+   with them.
 3. On Linux `$XDG_RUNTIME_DIR/gcr/ssh`, `$XDG_RUNTIME_DIR/keyring/ssh` and
    `$XDG_RUNTIME_DIR/openssh_agent`; on macOS what
    `launchctl getenv SSH_AUTH_SOCK` prints.
@@ -95,9 +99,49 @@ itself and an agent of another user are skipped. So it does not matter
 whether yubihelper is started before or after the other agent, from a shell
 or as a service. With `-d` the log names the agent each client got.
 
-A program started where `SSH_AUTH_SOCK` already names yubihelper, in `tmux`
-or in a desktop session that exports it, is found an agent by steps 2 and 3
-only. Name the socket in `[upstream]` when they find the wrong one.
+What a process was started with stays on record whatever it sets for itself
+later. A shell that has run `eval $(yubihelper agent)` was itself started
+with the agent of the session; that is the one found for the programs it
+starts. `YKH_OTHER_AGENT` is for an agent the shell took up after it was
+started: the start commands set it to what `SSH_AUTH_SOCK` names when they
+are printed, unless that is yubihelper already, and whatever the shell
+starts next is started with it. A command run as `yubihelper agent COMMAND`
+gets it the same way.
+
+A program started where `SSH_AUTH_SOCK` names yubihelper and nothing has set
+`YKH_OTHER_AGENT`, as in a desktop session that exports the socket of
+yubihelper to every program, is found an agent by steps 2 and 3 only. Name
+the socket in `[upstream]` when they find the wrong one.
+
+### An agent started from the shell profile
+
+A profile may start an agent of its own, with `eval $(ssh-agent)` or with a
+tool such as keychain. The shell was not started with that agent, so the
+order of the two lines decides how its keys are reached.
+
+yubihelper last, the order to prefer:
+
+```sh
+eval $(keychain --eval -q)    # or: eval $(ssh-agent)
+eval $(yubihelper agent)
+```
+
+`SSH_AUTH_SOCK` names yubihelper, and its start commands have kept the agent
+of the line before in `YKH_OTHER_AGENT`. Everything started from the shell
+talks to yubihelper and gets the keys of both.
+
+yubihelper first:
+
+```sh
+eval $(yubihelper agent)
+eval $(keychain --eval -q)
+```
+
+`SSH_AUTH_SOCK` names the agent of the profile. `ssh` comes to yubihelper
+only where `IdentityAgent` sends it, and gets the keys of both there;
+without `IdentityAgent` the YubiKey is not used from such a shell. `ssh-add`
+and `ssh-keygen -Y sign` talk to the agent of the profile: the keys of the
+YubiKey are not listed, and yubihelper asks no question.
 
 ### The question
 
