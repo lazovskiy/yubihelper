@@ -651,7 +651,7 @@ fn usual_start_commands(place: &Place, pid: u32) -> String {
 fn start_commands_keep_the_agent_the_shell_used_until_now() {
     let mut place = Place::new();
     let other = "/tmp/ssh-XXXXuWt5Qm/agent.4242";
-    let keeping = format!("YKH_OTHER_AGENT={other}; export YKH_OTHER_AGENT;\n");
+    let keeping = format!("FORMER_SSH_AUTH_SOCK={other}; export FORMER_SSH_AUTH_SOCK;\n");
 
     let first = place
         .agent(&[])
@@ -672,7 +672,9 @@ fn start_commands_keep_the_agent_the_shell_used_until_now() {
         .unwrap();
     assert_eq!(
         text(&next.stdout),
-        format!("{usual}YKH_OTHER_AGENT=/run/user/1000/gcr/ssh; export YKH_OTHER_AGENT;\n")
+        format!(
+            "{usual}FORMER_SSH_AUTH_SOCK=/run/user/1000/gcr/ssh; export FORMER_SSH_AUTH_SOCK;\n"
+        )
     );
     let csh = place
         .agent(&["-c"])
@@ -683,7 +685,7 @@ fn start_commands_keep_the_agent_the_shell_used_until_now() {
         text(&csh.stdout),
         format!(
             "setenv SSH_AUTH_SOCK {};\nsetenv SSH_AGENT_PID {pid};\necho Agent pid {pid};\n\
-             setenv YKH_OTHER_AGENT {other};\n",
+             setenv FORMER_SSH_AUTH_SOCK {other};\n",
             place.socket().display()
         )
     );
@@ -695,7 +697,7 @@ fn start_commands_keep_the_agent_the_shell_used_until_now() {
         let again = place
             .agent(&[])
             .env("SSH_AUTH_SOCK", named)
-            .env("YKH_OTHER_AGENT", other)
+            .env("FORMER_SSH_AUTH_SOCK", other)
             .output()
             .unwrap();
         assert_eq!(text(&again.stdout), usual, "{named:?}");
@@ -706,7 +708,7 @@ fn start_commands_keep_the_agent_the_shell_used_until_now() {
 fn command_is_told_of_the_agent_it_would_have_used() {
     let mut place = Place::new();
     let other = "/tmp/ssh-XXXXuWt5Qm/agent.4242";
-    let script = r#"echo "$YKH_OTHER_AGENT""#;
+    let script = r#"echo "$FORMER_SSH_AUTH_SOCK""#;
     let told = |place: &Place| {
         let output = place
             .agent(&["sh", "-c", script])
@@ -731,7 +733,7 @@ fn command_is_told_of_the_agent_it_would_have_used() {
     let output = place
         .agent(&["sh", "-c", script])
         .env("SSH_AUTH_SOCK", place.socket())
-        .env("YKH_OTHER_AGENT", "/run/kept.sock")
+        .env("FORMER_SSH_AUTH_SOCK", "/run/kept.sock")
         .output()
         .unwrap();
     assert_eq!(text(&output.stdout), "/run/kept.sock\n");
@@ -807,7 +809,7 @@ fn keys_of_an_agent_started_from_the_profile_are_offered() {
         eval $("$BIN" --config "$CONFIG" agent -a "$SOCK") > /dev/null || exit 1
         echo "pid=$SSH_AGENT_PID"
         echo "sock=$SSH_AUTH_SOCK"
-        echo "kept=$YKH_OTHER_AGENT"
+        echo "kept=$FORMER_SSH_AUTH_SOCK"
         ssh-add -L
         true
     "#;
@@ -822,7 +824,7 @@ fn keys_of_an_agent_started_from_the_profile_are_offered() {
         // No agent of a real desktop is to be found, or woken up.
         .env("XDG_RUNTIME_DIR", place.dir.path())
         .env_remove("SSH_AGENT_PID")
-        .env_remove("YKH_OTHER_AGENT")
+        .env_remove("FORMER_SSH_AUTH_SOCK")
         .output()
         .unwrap();
     let stdout = text(&output.stdout);

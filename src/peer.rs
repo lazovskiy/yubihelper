@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-use crate::upstream::OTHER_AGENT_VARIABLE;
+use crate::upstream::FORMER_SOCKET_VARIABLE;
 
 /// How many ancestors of the client are reported.
 const MAX_DEPTH: usize = 3;
@@ -17,7 +17,7 @@ const MAX_ANCESTORS: usize = 16;
 /// The variables that name an agent, in the order they are trusted for
 /// one process: the agent it uses, then the one its shell used before the
 /// start commands of this agent.
-const AGENT_SOCKET_VARIABLES: [&str; 2] = ["SSH_AUTH_SOCK", OTHER_AGENT_VARIABLE];
+const AGENT_SOCKET_VARIABLES: [&str; 2] = ["SSH_AUTH_SOCK", FORMER_SOCKET_VARIABLE];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Process {
@@ -220,7 +220,7 @@ mod tests {
         let mut shell = Command::new("sh")
             .args(["-c", script])
             .env("SSH_AUTH_SOCK", socket)
-            .env_remove(OTHER_AGENT_VARIABLE)
+            .env_remove(FORMER_SOCKET_VARIABLE)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -296,7 +296,7 @@ mod tests {
         // `SSH_AUTH_SOCK`, the one before it in the variable of its own.
         let (shell, child) = shell(
             "/run/of-the-session.sock",
-            "SSH_AUTH_SOCK=/run/of-the-shell.sock YKH_OTHER_AGENT=/run/kept.sock sleep 5 & \
+            "SSH_AUTH_SOCK=/run/of-the-shell.sock FORMER_SSH_AUTH_SOCK=/run/kept.sock sleep 5 & \
              echo $!; wait",
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

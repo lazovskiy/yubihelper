@@ -23,7 +23,7 @@ use yubihelper::prompt::{self, Dialog};
 use yubihelper::tags;
 use yubihelper::token::piv::{PivToken, slot_name};
 use yubihelper::ui;
-use yubihelper::upstream::{self, OTHER_AGENT_VARIABLE, Upstream};
+use yubihelper::upstream::{self, FORMER_SOCKET_VARIABLE, Upstream};
 
 /// SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking.
 #[derive(Debug, Parser)]
@@ -404,7 +404,7 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     let start_commands = |pid: u32| {
         let mut commands = shell.start_commands(&path, pid);
         if let Some(other) = &replaced {
-            commands.push_str(&shell.other_agent_commands(other));
+            commands.push_str(&shell.former_socket_commands(other));
         }
         commands
     };
@@ -435,7 +435,7 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
             .args(&options.command[1..])
             .env("SSH_AUTH_SOCK", &path)
             .env("SSH_AGENT_PID", pid.to_string())
-            .envs(replaced.iter().map(|other| (OTHER_AGENT_VARIABLE, other)))
+            .envs(replaced.iter().map(|other| (FORMER_SOCKET_VARIABLE, other)))
             .exec();
         return Err(error).with_context(|| format!("running {}", options.command[0].display()));
     }
@@ -457,7 +457,7 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
                     .args(&options.command[1..])
                     .env("SSH_AUTH_SOCK", &path)
                     .env("SSH_AGENT_PID", child.to_string())
-                    .envs(replaced.iter().map(|other| (OTHER_AGENT_VARIABLE, other)))
+                    .envs(replaced.iter().map(|other| (FORMER_SOCKET_VARIABLE, other)))
                     .exec();
                 let _ = daemon::terminate(child);
                 return Err(error)
