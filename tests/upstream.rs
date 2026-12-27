@@ -793,10 +793,12 @@ async fn key_nobody_has_is_refused_without_a_question() {
     assert!(harness.questions().is_empty());
 }
 
-/// A shell that has run `eval $(yubihelper agent)` was itself started with
-/// the agent of the session: that is where its `ssh` finds the other keys.
+/// A client is found the agent it was itself started with. A shell that was
+/// started with the other agent and then points itself at this one by hand,
+/// without the start commands, starts its `ssh` with this agent alone: what
+/// the shell was started with is not looked at.
 #[tokio::test(flavor = "multi_thread")]
-async fn other_agent_is_the_one_the_shell_of_the_client_was_started_with() {
+async fn other_agent_is_not_the_one_a_parent_of_the_client_was_started_with() {
     let harness = Harness::start_with(
         Confirm::Always,
         Answer::Yes,
@@ -804,10 +806,8 @@ async fn other_agent_is_the_one_the_shell_of_the_client_was_started_with() {
         Vec::new(),
     )
     .await;
-    let laptop = harness.other_key("laptop", OTHER_KEY).await;
+    harness.other_key("laptop", OTHER_KEY).await;
 
-    // The shell is started with the other agent and then points itself,
-    // and what it starts, at the agent under test.
     let script = format!(
         "SSH_AUTH_SOCK='{}'; export SSH_AUTH_SOCK; ssh-add -L",
         harness.socket.display()
@@ -815,10 +815,10 @@ async fn other_agent_is_the_one_the_shell_of_the_client_was_started_with() {
     let listed = run(harness.directly("sh").args(["-c", &script]))
         .await
         .unwrap();
-    assert_eq!(lines(&listed), [harness.token_public(), laptop]);
+    assert_eq!(lines(&listed), [harness.token_public()]);
 }
 
-/// A client whose ancestors name no agent gets the one this agent knows of:
+/// A client that names no other agent gets the one this agent knows of:
 /// the one it was started with, or the one of the desktop.
 #[tokio::test(flavor = "multi_thread")]
 async fn other_agent_of_a_client_that_names_none_is_the_known_one() {
@@ -831,8 +831,8 @@ async fn other_agent_of_a_client_that_names_none_is_the_known_one() {
     .await;
     let laptop = harness.other_key("laptop", OTHER_KEY).await;
 
-    // The client outlives the shell that started it, so that no ancestor
-    // of this test, whatever agent it was started with, is its ancestor.
+    // The client outlives the shell that started it: whatever agent this
+    // test and its parents were started with is nothing the client names.
     let script = "(sleep 0.3; exec ssh-add -L > listed 2>&1) &";
     run(harness.command("sh").args(["-c", script]))
         .await

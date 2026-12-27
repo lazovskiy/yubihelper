@@ -82,8 +82,8 @@ impl Upstream {
     }
 
     /// Where the other agent of the client `pid` may listen, the most
-    /// likely place first. Reads what other processes were started with:
-    /// not for a thread of the async runtime.
+    /// likely place first. Reads what the client was started with: not for
+    /// a thread of the async runtime.
     ///
     /// A client names its own agent, and only its own requests go there. It
     /// could have gone there by itself.

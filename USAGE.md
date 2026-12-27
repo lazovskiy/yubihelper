@@ -187,11 +187,8 @@ when `socket` in `[upstream]` is `"auto"`, which is the default.
 For each client that connects, yubihelper tries these paths in order and
 uses the first one where an agent answers:
 
-1. **The client and its parents.** yubihelper looks at the program that
-   connected (for example `ssh`), then at its parent (for example `bash`),
-   then at the parent of that, and so on. For each of them it takes
-   `SSH_AUTH_SOCK`, then `FORMER_SSH_AUTH_SOCK`, with the values the program
-   was started with.
+1. **The client.** The program that connected, for example `ssh`. First its
+   `SSH_AUTH_SOCK`, then its `FORMER_SSH_AUTH_SOCK`.
 2. **yubihelper itself.** `SSH_AUTH_SOCK`, then `FORMER_SSH_AUTH_SOCK`, with
    the values yubihelper was started with.
 3. **Usual paths.** On Linux: `$XDG_RUNTIME_DIR/gcr/ssh`,
@@ -200,21 +197,23 @@ uses the first one where an agent answers:
 
 yubihelper skips its own socket and any agent that belongs to another user.
 
-"The values the program was started with" needs an example. The system
-keeps a record of the variables each program had at the moment it started.
-The record does not change when the program later changes its own
-variables.
+Two examples of step 1:
 
-- Your terminal starts `bash` with `SSH_AUTH_SOCK=/run/user/1000/gcr/ssh`.
-- `bash` runs `eval $(yubihelper agent)`. Inside `bash` the variable now
-  names yubihelper. The record still says `gcr/ssh`.
-- You run `ssh db`. This `ssh` was started with the path of yubihelper,
-  which is skipped. Its parent `bash` was started with `gcr/ssh`. That is
-  the other agent for this `ssh`.
+- **`ssh` from a shell that ran `eval $(yubihelper agent)`.** This `ssh` has
+  `SSH_AUTH_SOCK=/run/user/1000/yubihelper/agent.sock`, which is skipped,
+  and `FORMER_SSH_AUTH_SOCK=/tmp/ssh-XXXXXXqPb3xY/agent.4021`. The second
+  one is the other agent for this `ssh`.
+- **`ssh` sent to yubihelper by `IdentityAgent`.** This `ssh` has
+  `SSH_AUTH_SOCK=/run/user/1000/gcr/ssh`. That is the other agent for this
+  `ssh`.
 
-Because the search runs for each client, the order of starting does not
-matter. yubihelper can start before or after the other agent, from a shell
-or as a service.
+yubihelper reads the values that the client was started with. It does not
+look at the parents of the client.
+
+The search runs for each client. So yubihelper can start before or after
+the other agent, from a shell or as a service. A new shell also gets the
+right agent when the other agent has a new address since yubihelper
+started: its `eval` line saves the address that is current in that shell.
 
 To see which agent a client got, run the agent with `-d`:
 
@@ -222,8 +221,13 @@ To see which agent a client got, run the agent with `-d`:
 [2026-01-15T09:12:03Z DEBUG yubihelper::upstream] other keys come from the agent at /run/user/1000/gcr/ssh
 ```
 
-One case finds nothing in step 1: a desktop session that gives the socket of
-yubihelper to every program, where nothing has set `FORMER_SSH_AUTH_SOCK`.
+Step 1 finds nothing when the client has the socket of yubihelper in
+`SSH_AUTH_SOCK` and no `FORMER_SSH_AUTH_SOCK`. That happens in two cases:
+
+- a desktop session that gives the socket of yubihelper to every program;
+- a shell where you set `SSH_AUTH_SOCK` to yubihelper by hand, not with the
+  `eval` line.
+
 Then only steps 2 and 3 apply. If they find the wrong agent, name the right
 socket in `[upstream]`.
 
