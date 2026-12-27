@@ -19,7 +19,7 @@ use yubihelper::i18n::Lang;
 use yubihelper::pin::PinEntry;
 use yubihelper::prompt::Dialog;
 use yubihelper::token::{Attendant, KeyInfo, Token, TokenError, TouchPolicy};
-use yubihelper::upstream::{Confirm, OTHER_AGENT_VARIABLE, Source, Upstream};
+use yubihelper::upstream::{Confirm, FORMER_SOCKET_VARIABLE, Source, Upstream};
 
 const TOKEN_KEY: &str = "key of the token";
 const OTHER_KEY: &str = "work laptop";
@@ -216,7 +216,7 @@ impl Harness {
         command
             .env("SSH_AUTH_SOCK", socket)
             // Whatever agent the shell these tests are run from has kept.
-            .env_remove(OTHER_AGENT_VARIABLE)
+            .env_remove(FORMER_SOCKET_VARIABLE)
             .current_dir(self.dir.path())
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -884,8 +884,8 @@ async fn other_agent_is_the_one_the_shell_used_when_it_took_the_start_commands()
     let (_desktop, desktop_socket, desktop_key) = agent_of_the_desktop(&harness).await;
 
     let script = format!(
-        "SSH_AUTH_SOCK='{}'; {OTHER_AGENT_VARIABLE}='{}'; \
-         export SSH_AUTH_SOCK {OTHER_AGENT_VARIABLE}; ssh-add -L; :",
+        "SSH_AUTH_SOCK='{}'; {FORMER_SOCKET_VARIABLE}='{}'; \
+         export SSH_AUTH_SOCK {FORMER_SOCKET_VARIABLE}; ssh-add -L; :",
         harness.socket.display(),
         harness.other.display()
     );
@@ -920,7 +920,7 @@ async fn other_agent_is_the_one_ssh_would_have_used_without_identity_agent() {
     let output = run(server
         .login(&harness)
         .env("SSH_AUTH_SOCK", &harness.other)
-        .env(OTHER_AGENT_VARIABLE, &desktop_socket))
+        .env(FORMER_SOCKET_VARIABLE, &desktop_socket))
     .await
     .expect("login succeeds");
     assert!(output.contains("logged-in"), "{output}");

@@ -24,7 +24,7 @@ use crate::wire::MAX_MESSAGE_LEN;
 
 /// Where a shell that took the start commands of this agent keeps the
 /// agent it used before, for the programs it starts.
-pub const OTHER_AGENT_VARIABLE: &str = "YKH_OTHER_AGENT";
+pub const FORMER_SOCKET_VARIABLE: &str = "FORMER_SSH_AUTH_SOCK";
 
 /// How long the other agent is given to take a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -157,10 +157,10 @@ pub fn replaced(named: Option<OsString>, own_socket: &Path) -> Option<PathBuf> {
 
 /// Where an agent started with the variables `variable` gives looks for the
 /// other one when a client names none: the agent it was started with, the
-/// one a shell kept in [`OTHER_AGENT_VARIABLE`], then where desktops put
+/// one a shell kept in [`FORMER_SOCKET_VARIABLE`], then where desktops put
 /// theirs.
 pub fn fallbacks(variable: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = ["SSH_AUTH_SOCK", OTHER_AGENT_VARIABLE]
+    let mut found: Vec<PathBuf> = ["SSH_AUTH_SOCK", FORMER_SOCKET_VARIABLE]
         .into_iter()
         .filter_map(variable)
         .map(PathBuf::from)
@@ -294,7 +294,7 @@ mod tests {
     fn agent_looks_where_it_was_started_then_where_a_shell_kept_one() {
         let variable = |name: &str| match name {
             "SSH_AUTH_SOCK" => Some(OsString::from("/run/started-with.sock")),
-            "YKH_OTHER_AGENT" => Some(OsString::from("/run/kept.sock")),
+            "FORMER_SSH_AUTH_SOCK" => Some(OsString::from("/run/kept.sock")),
             _ => None,
         };
         let mut expected = vec![
