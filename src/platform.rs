@@ -48,6 +48,53 @@ pub fn well_known_agent_sockets() -> Vec<PathBuf> {
     }
 }
 
+/// The display of the user's graphical session, as the variables that name
+/// it and their values; empty when there is nobody to ask.
+///
+/// A program started by a service of the session manager has the
+/// environment of that service, and a service started before the desktop
+/// has no display in it. The desktop tells the manager its display once it
+/// is up, so the manager knows what such a program does not.
+pub fn session_display() -> Vec<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("systemctl")
+            .args(["--user", "show-environment"])
+            // The manager of this user is the one in the runtime directory;
+            // an address of a bus in the environment could name another.
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| display_in(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The variables of a display among the lines of `systemctl
+/// show-environment`, one `NAME=value` each.
+#[cfg(target_os = "linux")]
+fn display_in(environment: &str) -> Vec<(String, String)> {
+    const VARIABLES: [&str; 3] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"];
+    environment
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        // A value with anything but plain characters is printed quoted for
+        // a shell, as $'...'. The name of a display has none, and a path to
+        // an X authority that does is left out: X then goes by its default.
+        .filter(|(name, value)| {
+            VARIABLES.contains(name) && !value.is_empty() && !value.starts_with("$'")
+        })
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
@@ -128,5 +175,50 @@ pub fn color_emoji_fonts() -> &'static [&'static str] {
             "/usr/share/fonts/noto/NotoColorEmoji.ttf",
             "/usr/share/fonts/google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
         ]
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.to_owned(), value.to_owned())
+    }
+
+    #[test]
+    fn display_of_the_session_is_what_its_manager_has_for_it() {
+        let environment = "HOME=/home/user\n\
+                           LANG=en_US.UTF-8\n\
+                           DISPLAY=:0\n\
+                           SSH_AUTH_SOCK=/run/user/1000/gcr/ssh\n\
+                           WAYLAND_DISPLAY=wayland-0\n\
+                           XAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.IJB103\n";
+        assert_eq!(
+            display_in(environment),
+            [
+                pair("DISPLAY", ":0"),
+                pair("WAYLAND_DISPLAY", "wayland-0"),
+                pair("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.IJB103"),
+            ]
+        );
+    }
+
+    #[test]
+    fn manager_of_a_session_without_a_desktop_has_no_display() {
+        assert_eq!(display_in("HOME=/home/user\nLANG=C\n"), []);
+        assert_eq!(display_in(""), []);
+    }
+
+    #[test]
+    fn variable_is_a_display_by_its_whole_name() {
+        let environment = "MY_DISPLAY=:7\nDISPLAY_NAME=:8\nWAYLAND_DISPLAY\nDISPLAY=\n";
+        assert_eq!(display_in(environment), []);
+    }
+
+    #[test]
+    fn value_quoted_for_a_shell_is_not_taken_as_it_is_printed() {
+        let environment = "XAUTHORITY=$'/home/a user/.Xauthority'\nDISPLAY=:1\n";
+        assert_eq!(display_in(environment), [pair("DISPLAY", ":1")]);
     }
 }

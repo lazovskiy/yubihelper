@@ -267,6 +267,21 @@ fn show_dialog(kind: DialogKind) -> i32 {
 /// program is when it is run as `yubihelper-askpass`. The exit status is
 /// the answer as OpenSSH reads it: zero is a yes, or a secret printed.
 fn ask_for_an_agent(prompt: Option<OsString>) -> i32 {
+    // The agent that asks runs this program with its own environment, and
+    // an agent of the session is started before the desktop: it has no
+    // display to name. The session manager is asked for it then.
+    let named = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !named {
+        for (name, value) in platform::session_display() {
+            if std::env::var_os(&name).is_none() {
+                // SAFETY: the process has one thread: nothing before this
+                // starts another, and the dialog is not open yet.
+                unsafe { std::env::set_var(name, value) };
+            }
+        }
+    }
     let prompt = prompt.unwrap_or_default();
     let hint = std::env::var("SSH_ASKPASS_PROMPT").ok();
     let kind = askpass::Kind::from_hint(hint.as_deref());
