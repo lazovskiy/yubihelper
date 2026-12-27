@@ -6,6 +6,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::upstream::OTHER_AGENT_VARIABLE;
+
 /// The shell the printed commands are for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell {
@@ -36,6 +38,17 @@ impl Shell {
                  setenv SSH_AGENT_PID {pid};\n\
                  echo Agent pid {pid};\n"
             ),
+        }
+    }
+
+    /// Commands that make a shell remember the agent this one takes the
+    /// place of. After the start commands its `SSH_AUTH_SOCK` names this
+    /// agent, and the programs it starts would not know of the other one.
+    pub fn other_agent_commands(self, other: &Path) -> String {
+        let (name, other) = (OTHER_AGENT_VARIABLE, quote(&other.to_string_lossy()));
+        match self {
+            Self::Sh => format!("{name}={other}; export {name};\n"),
+            Self::Csh => format!("setenv {name} {other};\n"),
         }
     }
 
@@ -190,6 +203,32 @@ mod tests {
         assert_eq!(
             Shell::Csh.kill_commands(7),
             "unsetenv SSH_AUTH_SOCK;\nunsetenv SSH_AGENT_PID;\necho Agent pid 7 killed;\n"
+        );
+    }
+
+    #[test]
+    fn other_agent_is_remembered_in_a_variable_of_its_own() {
+        let other = Path::new("/tmp/ssh-XXXXuWt5Qm/agent.4242");
+        assert_eq!(
+            Shell::Sh.other_agent_commands(other),
+            "YKH_OTHER_AGENT=/tmp/ssh-XXXXuWt5Qm/agent.4242; export YKH_OTHER_AGENT;\n"
+        );
+        assert_eq!(
+            Shell::Csh.other_agent_commands(other),
+            "setenv YKH_OTHER_AGENT /tmp/ssh-XXXXuWt5Qm/agent.4242;\n"
+        );
+    }
+
+    #[test]
+    fn other_agent_path_with_a_space_or_a_quote_stays_one_word() {
+        let other = Path::new("/home/a b/it's.sock");
+        assert_eq!(
+            Shell::Sh.other_agent_commands(other),
+            "YKH_OTHER_AGENT='/home/a b/it'\\''s.sock'; export YKH_OTHER_AGENT;\n"
+        );
+        assert_eq!(
+            Shell::Csh.other_agent_commands(other),
+            "setenv YKH_OTHER_AGENT '/home/a b/it'\\''s.sock';\n"
         );
     }
 

@@ -87,6 +87,10 @@ starts the agent once and finds the running one afterwards:
 eval $(yubihelper agent)
 ```
 
+If the profile starts another agent as well, `ssh-agent` or keychain, put
+this line after that one, see
+[USAGE.md](USAGE.md#an-agent-started-from-the-shell-profile).
+
 On Linux it can run as a service of the graphical session instead, see
 [USAGE.md](USAGE.md#running-the-agent). On GNOME and other Wayland desktops,
 `yubihelper desktop-entry` gives the dialogs their icon in the dock.

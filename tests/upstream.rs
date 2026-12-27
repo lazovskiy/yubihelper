@@ -19,7 +19,7 @@ use yubihelper::i18n::Lang;
 use yubihelper::pin::PinEntry;
 use yubihelper::prompt::Dialog;
 use yubihelper::token::{Attendant, KeyInfo, Token, TokenError, TouchPolicy};
-use yubihelper::upstream::{Confirm, Source, Upstream};
+use yubihelper::upstream::{Confirm, OTHER_AGENT_VARIABLE, Source, Upstream};
 
 const TOKEN_KEY: &str = "key of the token";
 const OTHER_KEY: &str = "work laptop";
@@ -215,6 +215,8 @@ impl Harness {
         let mut command = Command::new(program);
         command
             .env("SSH_AUTH_SOCK", socket)
+            // Whatever agent the shell these tests are run from has kept.
+            .env_remove(OTHER_AGENT_VARIABLE)
             .current_dir(self.dir.path())
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -841,6 +843,87 @@ async fn other_agent_of_a_client_that_names_none_is_the_known_one() {
         std::fs::read_to_string(&listed).is_ok_and(|text| text == expected)
     })
     .await;
+}
+
+/// One more `ssh-agent`, with one key of its own: the agent of the desktop
+/// in a session whose shell has started another one from its profile.
+async fn agent_of_the_desktop(harness: &Harness) -> (Child, PathBuf, String) {
+    let socket = harness.path("desktop.sock");
+    let process = Command::new("ssh-agent")
+        .arg("-D")
+        .arg("-a")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("starting ssh-agent");
+    eventually("the agent of the desktop listens", || socket.exists()).await;
+    new_key(&harness.path("desktop"), "key of the desktop").await;
+    run(harness.command_for("ssh-add", &socket).arg("desktop"))
+        .await
+        .expect("adding a key to the agent of the desktop");
+    (process, socket, harness.public("desktop"))
+}
+
+/// A profile that starts an agent of its own and then this one, as in
+/// `eval $(keychain --eval); eval $(yubihelper agent)`: the terminal
+/// started the shell with the agent of the desktop, and the agent of the
+/// profile is where the start commands of this agent have kept it.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_agent_is_the_one_the_shell_used_when_it_took_the_start_commands() {
+    let harness = Harness::start_with(
+        Confirm::Always,
+        Answer::Yes,
+        Other::Auto { fallback: false },
+        Vec::new(),
+    )
+    .await;
+    let laptop = harness.other_key("laptop", OTHER_KEY).await;
+    let (_desktop, desktop_socket, desktop_key) = agent_of_the_desktop(&harness).await;
+
+    let script = format!(
+        "SSH_AUTH_SOCK='{}'; {OTHER_AGENT_VARIABLE}='{}'; \
+         export SSH_AUTH_SOCK {OTHER_AGENT_VARIABLE}; ssh-add -L; :",
+        harness.socket.display(),
+        harness.other.display()
+    );
+    let listed = run(harness
+        .command_for("sh", &desktop_socket)
+        .args(["-c", &script]))
+    .await
+    .unwrap();
+    assert_eq!(lines(&listed), [harness.token_public(), laptop]);
+    assert!(!listed.contains(&desktop_key), "{listed}");
+}
+
+/// The other order, `eval $(yubihelper agent); eval $(keychain --eval)`:
+/// the shell ends up with the agent of the profile in `SSH_AUTH_SOCK`, and
+/// `ssh` comes here because `IdentityAgent` says so. The agent `ssh` was
+/// started with is the other one, not the one the shell had kept before.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_agent_is_the_one_ssh_would_have_used_without_identity_agent() {
+    let harness = Harness::start_with(
+        Confirm::Always,
+        Answer::Yes,
+        Other::Auto { fallback: false },
+        Vec::new(),
+    )
+    .await;
+    harness.other_key("laptop", OTHER_KEY).await;
+    let (_desktop, desktop_socket, _) = agent_of_the_desktop(&harness).await;
+    let Some(server) = Server::start(&harness, "laptop").await else {
+        return;
+    };
+
+    let output = run(server
+        .login(&harness)
+        .env("SSH_AUTH_SOCK", &harness.other)
+        .env(OTHER_AGENT_VARIABLE, &desktop_socket))
+    .await
+    .expect("login succeeds");
+    assert!(output.contains("logged-in"), "{output}");
 }
 
 /// A throwaway `sshd` that accepts the key `name`.

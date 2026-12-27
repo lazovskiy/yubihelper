@@ -23,7 +23,7 @@ use yubihelper::prompt::{self, Dialog};
 use yubihelper::tags;
 use yubihelper::token::piv::{PivToken, slot_name};
 use yubihelper::ui;
-use yubihelper::upstream::Upstream;
+use yubihelper::upstream::{self, OTHER_AGENT_VARIABLE, Upstream};
 
 /// SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking.
 #[derive(Debug, Parser)]
@@ -383,18 +383,21 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         resolve_with_ssh: config.hosts.resolve_with_ssh,
         lang,
     };
-    // The agent this one takes the place of: what the variable says before
-    // the start commands change it, then where desktops put theirs.
-    let mut other_agents: Vec<PathBuf> = std::env::var_os("SSH_AUTH_SOCK")
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
-    other_agents.extend(platform::well_known_agent_sockets());
+    // The agent the caller uses now, which the start commands replace with
+    // this one: they keep it in a variable of its own.
+    let replaced = upstream::replaced(std::env::var_os("SSH_AUTH_SOCK"), &path);
+    let start_commands = |pid: u32| {
+        let mut commands = shell.start_commands(&path, pid);
+        if let Some(other) = &replaced {
+            commands.push_str(&shell.other_agent_commands(other));
+        }
+        commands
+    };
     let upstream = Upstream {
         source: config.upstream_source(),
         confirm: config.upstream.confirm,
         own_socket: Some(path.clone()),
-        fallbacks: other_agents,
+        fallbacks: upstream::fallbacks(|name| std::env::var_os(name)),
         dialog: Dialog::new(platform::builtin_dialog("confirm")),
     };
     let agent = Agent::with_upstream(
@@ -410,13 +413,14 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         && let Some(Ok(pid)) = agent::running(&path)
     {
         if options.command.is_empty() {
-            print!("{}", shell.start_commands(&path, pid));
+            print!("{}", start_commands(pid));
             return Ok(());
         }
         let error = std::process::Command::new(&options.command[0])
             .args(&options.command[1..])
             .env("SSH_AUTH_SOCK", &path)
             .env("SSH_AGENT_PID", pid.to_string())
+            .envs(replaced.iter().map(|other| (OTHER_AGENT_VARIABLE, other)))
             .exec();
         return Err(error).with_context(|| format!("running {}", options.command[0].display()));
     }
@@ -438,6 +442,7 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
                     .args(&options.command[1..])
                     .env("SSH_AUTH_SOCK", &path)
                     .env("SSH_AGENT_PID", child.to_string())
+                    .envs(replaced.iter().map(|other| (OTHER_AGENT_VARIABLE, other)))
                     .exec();
                 let _ = daemon::terminate(child);
                 return Err(error)
@@ -450,12 +455,12 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
             }
         }
     } else if options.foreground || options.debug {
-        print!("{}", shell.start_commands(&path, std::process::id()));
+        print!("{}", start_commands(std::process::id()));
         std::io::stdout().flush()?;
     } else {
         match daemon::fork().context("going to the background")? {
             Fork::Parent { child } => {
-                print!("{}", shell.start_commands(&path, child));
+                print!("{}", start_commands(child));
                 std::io::stdout().flush()?;
                 // The socket and its file are the child's now.
                 std::process::exit(0);

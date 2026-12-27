@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::upstream::OTHER_AGENT_VARIABLE;
+
 /// How many ancestors of the client are reported.
 const MAX_DEPTH: usize = 3;
 
 /// How far up from the client its agent is looked for.
 const MAX_ANCESTORS: usize = 16;
 
-const AGENT_SOCKET_VARIABLE: &[u8] = b"SSH_AUTH_SOCK=";
+/// The variables that name an agent, in the order they are trusted for
+/// one process: the agent it uses, then the one its shell used before the
+/// start commands of this agent.
+const AGENT_SOCKET_VARIABLES: [&str; 2] = ["SSH_AUTH_SOCK", OTHER_AGENT_VARIABLE];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Process {
@@ -159,6 +164,11 @@ pub fn process_chain(pid: u32) -> Vec<Process> {
 /// own variables later. A shell that ran `eval $(yubihelper agent)` was
 /// started with the agent of the session; so was an `ssh` that is pointed
 /// here by `IdentityAgent`.
+///
+/// A shell may have changed agents before it took the start commands, as
+/// one whose profile starts `ssh-agent` does: that agent is in none of the
+/// records, and the start commands keep it in a variable of its own for
+/// what the shell starts next.
 pub fn agent_sockets(pid: u32) -> Vec<PathBuf> {
     let Ok(mut system) = System::new() else {
         return Vec::new();
@@ -174,16 +184,23 @@ pub fn agent_sockets(pid: u32) -> Vec<PathBuf> {
         let Some(process) = system.process(pid) else {
             break;
         };
-        let socket = process
-            .environ()
-            .iter()
-            .find_map(|variable| variable.as_bytes().strip_prefix(AGENT_SOCKET_VARIABLE))
-            .filter(|path| !path.is_empty())
-            .map(|path| PathBuf::from(OsStr::from_bytes(path)));
-        if let Some(socket) = socket
-            && !sockets.contains(&socket)
-        {
-            sockets.push(socket);
+        for name in AGENT_SOCKET_VARIABLES {
+            let socket = process
+                .environ()
+                .iter()
+                .find_map(|variable| {
+                    variable
+                        .as_bytes()
+                        .strip_prefix(name.as_bytes())?
+                        .strip_prefix(b"=")
+                })
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(OsStr::from_bytes(path)));
+            if let Some(socket) = socket
+                && !sockets.contains(&socket)
+            {
+                sockets.push(socket);
+            }
         }
         next = process.parent();
     }
@@ -203,6 +220,7 @@ mod tests {
         let mut shell = Command::new("sh")
             .args(["-c", script])
             .env("SSH_AUTH_SOCK", socket)
+            .env_remove(OTHER_AGENT_VARIABLE)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -264,6 +282,38 @@ mod tests {
             Some(
                 &[
                     PathBuf::from("/run/of-the-shell.sock"),
+                    PathBuf::from("/run/of-the-session.sock")
+                ][..]
+            ),
+            "{sockets:?}"
+        );
+        stop(shell, child);
+    }
+
+    #[test]
+    fn agent_kept_by_the_shell_comes_after_the_one_a_process_uses() {
+        // What a shell that changed agents twice starts: the last agent in
+        // `SSH_AUTH_SOCK`, the one before it in the variable of its own.
+        let (shell, child) = shell(
+            "/run/of-the-session.sock",
+            "SSH_AUTH_SOCK=/run/of-the-shell.sock YKH_OTHER_AGENT=/run/kept.sock sleep 5 & \
+             echo $!; wait",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while process_chain(child)
+            .first()
+            .is_none_or(|process| process.name != "sleep")
+        {
+            assert!(std::time::Instant::now() < deadline, "sleep did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sockets = agent_sockets(child);
+        assert_eq!(
+            sockets.get(..3),
+            Some(
+                &[
+                    PathBuf::from("/run/of-the-shell.sock"),
+                    PathBuf::from("/run/kept.sock"),
                     PathBuf::from("/run/of-the-session.sock")
                 ][..]
             ),
