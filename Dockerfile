@@ -69,6 +69,8 @@ ENV RUSTFLAGS="-C target-cpu=x86-64"
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
+# The unit files `install` writes are part of the binary.
+COPY dist dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo zigbuild --release --locked --target "x86_64-unknown-linux-gnu.${GLIBC}" \

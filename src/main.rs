@@ -16,6 +16,7 @@ use yubihelper::askpass;
 use yubihelper::config::{Config, PinDialog};
 use yubihelper::daemon::{self, Fork, Shell};
 use yubihelper::i18n::Lang;
+use yubihelper::install;
 use yubihelper::pin::{self, PinCache, PinEntry, PinLife};
 use yubihelper::platform;
 use yubihelper::probe;
@@ -62,6 +63,20 @@ enum Command {
     /// SVG file in the data directory of the user.
     DesktopEntry {
         /// Remove the two files instead.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Set the agent up for the desktop session: say what system this is
+    /// and what would be done, step by step. Nothing is changed without
+    /// `--apply`.
+    Install {
+        /// Print every file, link and command in full.
+        #[arg(long)]
+        show_actions: bool,
+        /// Make the changes.
+        #[arg(long)]
+        apply: bool,
+        /// Take the setup away instead.
         #[arg(long)]
         remove: bool,
     },
@@ -160,30 +175,29 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::DesktopEntry { remove } => desktop_entry(remove),
+        Command::Install {
+            show_actions,
+            apply,
+            remove,
+        } => install(
+            &config,
+            install::Options {
+                show_actions,
+                apply,
+                remove,
+            },
+        ),
         Command::Probe { command } => probe::run(command, config.serial),
     }
-}
-
-/// `$XDG_DATA_HOME`, where a user's desktop entries and icons live.
-fn data_home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| platform::home_dir().join(".local/share"))
 }
 
 /// Writes, or removes, what a desktop needs to show the icon for the
 /// dialogs: an entry named after their application id and the picture.
 fn desktop_entry(remove: bool) -> anyhow::Result<()> {
-    let data = data_home();
-    let icon = data
-        .join("icons/hicolor/scalable/apps")
-        .join(format!("{}.svg", ui::APP_ID));
-    let entry = data
-        .join("applications")
-        .join(format!("{}.desktop", ui::APP_ID));
+    let program = std::env::current_exe().context("finding the path of this program")?;
+    let [icon, entry] = install::icon_files(&platform::data_home(), &program);
     if remove {
-        for path in [&entry, &icon] {
+        for (path, ..) in [&entry, &icon] {
             match std::fs::remove_file(path) {
                 Ok(()) => println!("removed {}", path.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -192,31 +206,25 @@ fn desktop_entry(remove: bool) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let program = std::env::current_exe().context("finding the path of this program")?;
-    // The entry is there for its icon: it is not shown among the
-    // applications, and starting it would only print the version.
-    let text = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=yubihelper\n\
-         Comment=SSH agent for YubiKey with a touch prompt\n\
-         Exec=\"{}\" --version\n\
-         Icon={}\n\
-         StartupWMClass={}\n\
-         NoDisplay=true\n",
-        program.display(),
-        icon.display(),
-        ui::APP_ID,
-    );
-    for (path, content) in [(&icon, yubihelper::icon::svg()), (&entry, text)] {
+    for (path, content, _) in [icon, entry] {
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)
                 .with_context(|| format!("creating {}", directory.display()))?;
         }
-        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+        std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
         println!("wrote {}", path.display());
     }
     Ok(())
+}
+
+/// Sets the agent up for the desktop session, or says how it would.
+fn install(config: &Config, options: install::Options) -> anyhow::Result<()> {
+    let program = std::env::current_exe().context("finding the path of this program")?;
+    let manager = install::Systemctl;
+    let system = install::System::detect(&manager);
+    let places = install::Places::of_user(program, config.socket_path());
+    let mut out = std::io::stdout().lock();
+    Ok(install::run(options, &system, &places, &manager, &mut out)?)
 }
 
 fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {
@@ -281,6 +289,15 @@ fn ask_for_an_agent(prompt: Option<OsString>) -> i32 {
                 unsafe { std::env::set_var(name, value) };
             }
         }
+    }
+    // An agent may be run with a home directory that is not there, so that
+    // it finds no keys to load by itself, as `install` does for the agent
+    // of GNOME. The configuration of this program is in the real one.
+    if !platform::home_dir().is_dir()
+        && let Some(home) = platform::account_home()
+    {
+        // SAFETY: as above, the process has one thread.
+        unsafe { std::env::set_var("HOME", home) };
     }
     let prompt = prompt.unwrap_or_default();
     let hint = std::env::var("SSH_ASKPASS_PROMPT").ok();
