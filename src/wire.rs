@@ -81,6 +81,14 @@ pub fn sign_request(mut body: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((blob, data))
 }
 
+/// The flags of a `SIGN_REQUEST`, without its type byte: what follows the
+/// key and the data.
+pub fn sign_flags(mut body: &[u8]) -> Option<u32> {
+    take_string(&mut body)?;
+    take_string(&mut body)?;
+    take_u32(&mut body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

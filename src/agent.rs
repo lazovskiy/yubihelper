@@ -41,6 +41,7 @@ use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
 use crate::tags::{self, Marks};
 use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
 use crate::upstream::{Confirm, Link, Upstream};
+use crate::usercert::{self, UserCertificate};
 use crate::wire::{self, Identity, MAX_MESSAGE_LEN};
 
 /// How long the other agent is given for what takes it no time: its list
@@ -114,6 +115,9 @@ pub struct Agent {
     /// The requests the other agent is working on, for its askpass to
     /// find the dialog of the one it is asked about.
     waiting: Arc<std::sync::Mutex<Waiting>>,
+    /// The directory with the user's certificates, `~/.ssh`. `None`: the
+    /// agent offers no certificates for the keys of the token.
+    certificates: Option<PathBuf>,
 }
 
 /// The agent's side of a signature in progress, on the token's thread.
@@ -164,7 +168,7 @@ enum Other {
 
 #[derive(Debug, thiserror::Error)]
 enum Refusal {
-    #[error("certificates are not supported")]
+    #[error("the certificate is for a key that is not on the token")]
     Certificate,
     #[error("cancelled: {0}")]
     Cancelled(&'static str),
@@ -190,6 +194,26 @@ impl Agent {
         settings: Settings,
         upstream: Upstream,
     ) -> Arc<Self> {
+        Self::build(token, settings, upstream, None)
+    }
+
+    /// An agent that, on top of [`Agent::with_upstream`], offers the user
+    /// certificates it finds in `directory` for the keys of the token.
+    pub fn with_certificates(
+        token: Arc<dyn Token>,
+        settings: Settings,
+        upstream: Upstream,
+        directory: PathBuf,
+    ) -> Arc<Self> {
+        Self::build(token, settings, upstream, Some(directory))
+    }
+
+    fn build(
+        token: Arc<dyn Token>,
+        settings: Settings,
+        upstream: Upstream,
+        certificates: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             token,
             settings,
@@ -198,6 +222,7 @@ impl Agent {
             marks: Arc::default(),
             upstream,
             waiting: Arc::default(),
+            certificates,
         })
     }
 
@@ -397,21 +422,51 @@ impl Agent {
                 return failure();
             }
         };
-        let mut keys: Vec<Identity> = own
-            .into_iter()
-            .filter_map(|key| {
-                Some(Identity {
-                    blob: key_blob(&key.key)?,
-                    comment: key.comment,
+        let certificates = match own.is_empty() {
+            true => Vec::new(),
+            false => self.current_certificates().await,
+        };
+        // As in `ssh-agent` after `ssh-add`: a key, then its certificates.
+        let mut keys = Vec::new();
+        for key in own {
+            let Some(blob) = key_blob(&key.key) else {
+                continue;
+            };
+            let issued = certificates.iter().filter(|c| c.public_key == key.key);
+            let certified: Vec<Identity> = issued
+                .map(|certificate| Identity {
+                    blob: certificate.blob.clone(),
+                    comment: key.comment.clone(),
                 })
-            })
-            .collect();
+                .collect();
+            keys.push(Identity {
+                blob,
+                comment: key.comment,
+            });
+            keys.extend(certified);
+        }
         for key in &session.other_keys {
             if !keys.iter().any(|own| own.blob == key.blob) {
                 keys.push(key.clone());
             }
         }
         wire::identities_answer(&keys)
+    }
+
+    /// The user certificates of the directory that a server would accept
+    /// now. Read at every request: a certificate that was issued a moment
+    /// ago is offered without anything being told to the agent.
+    async fn current_certificates(&self) -> Vec<UserCertificate> {
+        let Some(directory) = self.certificates.clone() else {
+            return Vec::new();
+        };
+        spawn_blocking(move || {
+            let mut found = usercert::in_directory(&directory);
+            found.retain(UserCertificate::is_current);
+            found
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Asks the other agent for its keys and keeps them with the session.
@@ -546,6 +601,22 @@ impl Agent {
         frame: &[u8],
         cancel: CancellationToken,
     ) -> Vec<u8> {
+        // A certificate for a key of the token: the client names the
+        // certificate, the signature is made with the key, as `ssh-agent`
+        // does. Whether the certificate is any good is for the server.
+        if let Some((blob, data)) = wire::sign_request(&frame[1..])
+            && let Some(flags) = wire::sign_flags(&frame[1..])
+            && let Some(certificate) = UserCertificate::decode(blob)
+            && let Some(key) = key_blob(&certificate.public_key)
+            && self.is_own(&key).await
+        {
+            let request = SignRequest {
+                credential: PublicCredential::Key(certificate.public_key.clone()),
+                data: data.to_vec(),
+                flags,
+            };
+            return encode(self.sign(session, request, cancel).await);
+        }
         if !self.upstream.is_off()
             && let Some((blob, data)) = wire::sign_request(&frame[1..])
             && !self.is_own(blob).await
@@ -611,7 +682,13 @@ impl Agent {
             }
         };
         let details = self
-            .describe(session, key_name(&key), key_fingerprint(blob), data)
+            .describe(
+                session,
+                key_name(&key),
+                key_fingerprint(blob),
+                presented_certificate(data, blob),
+                data,
+            )
             .await;
         log::info!(
             "signature requested of the other agent: {}",
@@ -722,6 +799,7 @@ impl Agent {
                 session,
                 info.comment.clone(),
                 info.key.fingerprint(HashAlg::Sha256).to_string(),
+                key_blob(&info.key).and_then(|key| presented_certificate(&request.data, &key)),
                 &request.data,
             )
             .await;
@@ -832,6 +910,7 @@ impl Agent {
         session: &Session,
         key: String,
         key_fingerprint: String,
+        certificate: Option<prompt::Certificate>,
         data: &[u8],
     ) -> Details {
         let (chain, client) = match session.peer_pid {
@@ -860,6 +939,7 @@ impl Agent {
         Details {
             key,
             key_fingerprint,
+            certificate,
             chain,
             target,
             forwarded: session.is_forwarded(),
@@ -982,6 +1062,16 @@ fn encode(response: Response) -> Vec<u8> {
             failure()
         }
     }
+}
+
+/// What the dialog says of the certificate a login presents, see
+/// [`usercert::presented`].
+fn presented_certificate(data: &[u8], signer: &[u8]) -> Option<prompt::Certificate> {
+    let certificate = usercert::presented(data, signer)?;
+    Some(prompt::Certificate {
+        key_id: certificate.key_id,
+        principals: certificate.principals,
+    })
 }
 
 /// A public key as agents exchange it.

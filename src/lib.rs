@@ -24,10 +24,12 @@ pub mod ui;
 pub mod upstream;
 
 // Parts of the agent that neither the program nor its tests reach into.
+mod cert;
 mod hostcert;
 mod hosts;
 mod peer;
 mod request;
+mod usercert;
 mod wire;
 
 use std::sync::{Mutex, MutexGuard};

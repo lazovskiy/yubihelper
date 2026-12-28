@@ -72,6 +72,7 @@ Nothing in the test suite touches a YubiKey. The PC/SC connection and
 | `tests/cli.rs` | Starts the real binary the way `ssh-agent` is started: in the background, through `eval` in a shell, with `-k`, and around a command. |
 | `tests/upstream.rs` | Puts the agent in front of a real `ssh-agent` that holds software keys. |
 | `tests/askpass.rs` | Has that `ssh-agent` ask about a key added with `ssh-add -c`, through a script that hands the question to the test. It also starts the real binary as `yubihelper-askpass`: with no display, and with a stand-in for the session manager that names one. |
+| `tests/certificates.rs` | Has `ssh-keygen` issue certificates for the key of a software token. It checks which of them the agent offers, and logs in to a throwaway `sshd` that trusts the authority and no key. |
 | `tests/install.rs` | Starts the real binary as `yubihelper install` in a home directory of its own, with a stand-in for `systemctl` that keeps which units are turned on. |
 | `src/token/card.rs` | Checks the commands sent to the card, byte by byte, against a scripted card. |
 

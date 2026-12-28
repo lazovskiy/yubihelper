@@ -9,6 +9,7 @@ use ssh_key::Signature;
 use ssh_key::public::KeyData;
 
 use crate::hostcert::{self, HostCertificate};
+use crate::wire;
 
 const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
 const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
@@ -123,6 +124,25 @@ pub fn purpose(data: &[u8]) -> Purpose {
         };
     }
     user_auth(data).unwrap_or(Purpose::Unknown)
+}
+
+/// The public key a login presents to the server: a key or a certificate,
+/// as it goes over the wire. `None` if the data is not a login.
+pub fn login_key(data: &[u8]) -> Option<&[u8]> {
+    let mut reader = data;
+    let _session_id = wire::take_string(&mut reader)?;
+    let (&SSH_MSG_USERAUTH_REQUEST, mut reader) = reader.split_first()? else {
+        return None;
+    };
+    let _user = wire::take_string(&mut reader)?;
+    let _service = wire::take_string(&mut reader)?;
+    let method = wire::take_string(&mut reader)?;
+    if method != METHOD_PUBLICKEY.as_bytes() && method != METHOD_HOSTBOUND.as_bytes() {
+        return None;
+    }
+    let (_has_signature, mut reader) = reader.split_first()?;
+    let _algorithm = wire::take_string(&mut reader)?;
+    wire::take_string(&mut reader)
 }
 
 fn user_auth(data: &[u8]) -> Option<Purpose> {
@@ -241,5 +261,21 @@ mod tests {
         assert_eq!(purpose(&data), Purpose::Unknown);
         // Another authentication method.
         assert_eq!(purpose(&auth_request("password", None)), Purpose::Unknown);
+    }
+    #[test]
+    fn login_names_the_key_it_presents() {
+        for method in [METHOD_PUBLICKEY, METHOD_HOSTBOUND] {
+            let key = host_key();
+            let host = (method == METHOD_HOSTBOUND).then_some(&key);
+            let data = auth_request(method, host);
+            assert_eq!(login_key(&data), Some(&b"client-key-blob"[..]), "{method}");
+        }
+    }
+
+    #[test]
+    fn data_that_is_not_a_login_presents_no_key() {
+        assert_eq!(login_key(&auth_request("password", None)), None);
+        assert_eq!(login_key(b"SSHSIG and what follows"), None);
+        assert_eq!(login_key(b""), None);
     }
 }
