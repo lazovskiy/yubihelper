@@ -84,3 +84,6 @@ YKH_SNAPSHOT_DIR=/tmp/dialogs cargo test --test ui draw_for_inspection
 GitHub Actions runs the same suite, with `cargo fmt --check` and
 `cargo clippy`, on every push and pull request
 (`.github/workflows/ci.yml`).
+
+It runs the suite on macOS too, in a job of its own. A release does not wait
+for that job: GitHub does not always have a runner to give it.

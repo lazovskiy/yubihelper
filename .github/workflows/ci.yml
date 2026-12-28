@@ -76,9 +76,11 @@ jobs:
           path: dist-bin/
           if-no-files-found: error
 
-  macos:
-    name: Test and build on macOS
-    runs-on: macos-15
+  macos-build:
+    name: Build for macOS
+    # An Intel runner: the wait for an Apple silicon one can be longer than
+    # GitHub lets a job wait, and the build is the same on either.
+    runs-on: macos-15-intel
     env:
       # The oldest macOS that runs on Apple silicon.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -92,9 +94,6 @@ jobs:
           rustup default "$RUST_VERSION"
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --locked
 
       # PC/SC is a system framework here: nothing to link in.
       - name: Build for both architectures
@@ -120,10 +119,30 @@ jobs:
           path: dist-bin/
           if-no-files-found: error
 
+  macos-test:
+    name: Test on macOS (optional)
+    # An Apple silicon runner, so the tests run on the other architecture
+    # than the build. Such a runner is not always there to take the job, so
+    # the release does not wait for this job and the run does not fail with it.
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
   release:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build, macos]
+    needs: [test, build, macos-build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
