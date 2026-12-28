@@ -86,8 +86,23 @@ $ yubihelper keys
 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAA... YubiKey #12345678 PIV 9a
 ```
 
-**2. Start the agent.** Add this line to `~/.bashrc` or `~/.zshrc`. The
-first shell starts the agent. Every later shell finds the running one.
+**2. Start the agent.** There are two ways.
+
+*On a Linux desktop with systemd*, let yubihelper set itself up. It becomes
+the SSH agent of the whole session, for terminals and for graphical
+programs:
+
+```
+$ yubihelper install            # says what it found and what it would do
+$ yubihelper install --apply    # does it
+```
+
+The first command changes nothing. Read what it prints, then run the second
+one and restart the computer. You can skip step 3. See [Set up the whole
+session](USAGE.md#set-up-the-whole-session-yubihelper-install).
+
+*Anywhere else*, add this line to `~/.bashrc` or `~/.zshrc`. The first shell
+starts the agent. Every later shell finds the running one.
 
 ```sh
 eval $(yubihelper agent)
@@ -96,11 +111,6 @@ eval $(yubihelper agent)
 Does your profile also start another agent, such as `ssh-agent` or keychain?
 Then put this line after that one. See [Your profile starts an agent
 too](USAGE.md#your-profile-starts-an-agent-too).
-
-On Linux you can run the agent as a service of the graphical session
-instead. See [Run it as a service](USAGE.md#run-it-as-a-service). On GNOME
-and other Wayland desktops, run `yubihelper desktop-entry` once to give the
-dialogs their icon in the dock.
 
 **3. Tell `ssh` to use it.** Add this to `~/.ssh/config`. It works whatever
 other agent your desktop runs, and the keys in that agent stay usable. See
@@ -147,8 +157,8 @@ A dialog with the same three emoji appears. Read it, then touch the key.
 
 ## More
 
-- [USAGE.md](USAGE.md): agent options, keys that are not on the YubiKey, the
-  configuration file, marks, languages, limitations.
+- [USAGE.md](USAGE.md): agent options, `yubihelper install`, keys that are
+  not on the YubiKey, the configuration file, marks, languages, limitations.
 - [HOW_IT_WORKS.md](HOW_IT_WORKS.md): what happens to a request, the security
   model, why a touch wait cannot be cancelled.
 - [BUILDING.md](BUILDING.md): building from source, the portable Docker

@@ -66,15 +66,9 @@ The full text of the dialog, with command lines, is logged only with `-d`.
 
 ### Run it as a service
 
-On Linux the agent can run as a service of the graphical session. The unit
-runs `agent -D`. It expects the binary in `~/.cargo/bin`, where
-`cargo install` puts it. If your binary is somewhere else, change
-`ExecStart` in the unit.
-
-```sh
-install -Dm644 dist/yubihelper.service ~/.config/systemd/user/yubihelper.service
-systemctl --user enable --now yubihelper.service
-```
+On Linux with systemd the agent can run as a service of the graphical
+session. `yubihelper install` writes the unit and turns it on. See [Set up
+the whole session](#set-up-the-whole-session-yubihelper-install).
 
 ### Tell `ssh` to use it
 
@@ -102,6 +96,157 @@ after you change keys or the PIN with another tool. Two things to know:
 - A remembered PIN that is no longer right costs one PIN retry.
 - If a signature is still waiting for a touch when you run `ssh-add -D`, the
   PIN typed for that signature is not remembered either.
+
+## Set up the whole session: `yubihelper install`
+
+`yubihelper install` sets the agent up on a Linux desktop with systemd.
+After it, yubihelper is the SSH agent of the whole session. Terminals and
+graphical programs talk to it without `eval` in a profile and without
+`IdentityAgent` in `~/.ssh/config`. The agent of the desktop keeps your
+other keys, and yubihelper passes requests on to it.
+
+The command changes nothing until you ask it to:
+
+| Command | What it does |
+|---|---|
+| `yubihelper install` | Says what system it found and what it would do, step by step. |
+| `yubihelper install --show-actions` | The same, and prints every file in full. |
+| `yubihelper install --apply` | Makes the changes. |
+| `yubihelper install --remove` | Says what it would take away. Add `--apply` to do it. |
+
+This is what it prints on Ubuntu 26.04 with GNOME:
+
+```
+$ yubihelper install
+System
+  OS:              Ubuntu 26.04.1 LTS
+  Desktop:         GNOME on Wayland
+  Service manager: systemd, user session
+  Other agents:    gcr-ssh-agent.service, ssh-agent.service
+  PC/SC daemon:    found
+  This binary:     /home/alice/.local/bin/yubihelper
+
+The units will run this binary from where it is now. Run `yubihelper install`
+again after you move it.
+
+yubihelper will become the SSH agent of the whole session, in front of
+the other agents.
+
+1. Run the agent as a service of the graphical session.
+   systemd starts yubihelper when you log in to the desktop and stops it
+   when you log out.
+     create   ~/.config/systemd/user/yubihelper.service
+     run      systemctl --user enable yubihelper.service
+
+2. Make yubihelper the SSH agent of the whole session.
+   ...
+     create   ~/.config/systemd/user/yubihelper-auth-sock.service
+     run      systemctl --user enable yubihelper-auth-sock.service
+
+...
+
+Nothing was changed.
+  --show-actions  print every file in full
+  --apply         make the changes
+```
+
+Each line under a step is one action. The first word says what happens to
+the file or what command is run:
+
+| Word | Meaning |
+|---|---|
+| `create`, `link` | The file or link is not there yet. |
+| `replace`, `update` | It is there with other content. |
+| `add to` | A block of lines goes to the end of a file of yours. |
+| `remove` | With `--remove`: the file, the link or the block is taken away. |
+| `run` | A command is run. |
+| `skip` | Nothing to do. The reason follows, such as `up to date`. |
+| `blocked` | Something is in the way. `--apply` refuses to start until you deal with it. |
+
+Run `yubihelper install --apply` as often as you like. A second run finds
+everything in place and changes nothing.
+
+### What it sets up
+
+| Step | What is written | Why |
+|---|---|---|
+| The agent as a service | `yubihelper.service` in `~/.config/systemd/user`, turned on | systemd starts the agent with the desktop. |
+| The agent of the session | `yubihelper-auth-sock.service`, turned on | It sets `SSH_AUTH_SOCK` for the session to the socket of yubihelper, after the other agents have set it and before any program starts. |
+| The askpass of the other agent | The link `~/.local/bin/yubihelper-askpass`, and a file `yubihelper.conf` in `gcr-ssh-agent.service.d` and `ssh-agent.service.d` | The other agent asks about keys added with `ssh-add -c` through yubihelper. See [Make the other agent ask too](#make-the-other-agent-ask-too). |
+| No keys loaded behind your back | One more line in `gcr-ssh-agent.service.d/yubihelper.conf` | See below. |
+| The mark | A block at the end of `~/.ssh/config` | See [Marks](#marks-which-ssh-is-this-dialog-for). |
+| The icon | Two files under `~/.local/share`, on Wayland only | See [Icon](#icon). |
+
+Only the agents that the session has get a file. The units directory is
+`$XDG_CONFIG_HOME/systemd/user` if that variable is set.
+
+**The agent of GNOME and the keys in `~/.ssh`.** `gcr-ssh-agent` lists every
+key in `~/.ssh` that has a `.pub` file, and loads the key at its first use.
+It loads it without `-c`, so the agent never asks about it. It has no
+setting to turn this off. `install` starts `gcr-ssh-agent` with a `HOME`
+that does not exist, and the agent finds no keys. This was tried with gcr
+4.4. After it you add your keys yourself, and you decide which ones ask:
+
+```sh
+ssh-add -c ~/.ssh/id_ed25519
+```
+
+`AddKeysToAgent confirm` in `~/.ssh/config` and keychain with `--confirm`
+do the same.
+
+**The block in `~/.ssh/config`.** This is the only file of yours that
+`install` edits. It adds these lines at the end and touches nothing else:
+
+```
+# >>> yubihelper >>>
+# Added by `yubihelper install`. Keep this block at the end of the file.
+Match exec "/home/alice/.local/bin/yubihelper tag %h"
+# <<< yubihelper <<<
+```
+
+If the file already has a `yubihelper tag` line of yours, nothing is added.
+
+### After `--apply`
+
+**Restart the computer.** No service is restarted by `install`, because a
+restart of the other agent removes the keys it holds. The session takes the
+new agent when its service manager starts. Logging out is not enough while
+you are also logged in another way, over `ssh` for example.
+
+After the restart, check it in a new terminal:
+
+```
+$ echo $SSH_AUTH_SOCK
+/run/user/1000/yubihelper/agent.sock
+```
+
+**After you move the binary, run `yubihelper install --apply` again.** The
+units, the link and the block name the binary by its full path.
+
+### Take it away
+
+```
+$ yubihelper install --remove            # says what it would remove
+$ yubihelper install --remove --apply    # removes it
+```
+
+It turns the two units off, removes the files and the link, and removes the
+block from `~/.ssh/config`. Then restart the computer. Two things stay:
+
+- a file that you changed by hand after `install` wrote it;
+- a link `yubihelper-askpass` that leads to another program.
+
+The report names each of them with the word `skip`.
+
+### On other systems
+
+On macOS, and on Linux without a systemd user session, `install` says what
+it found and prints the steps to do by hand. `--apply` changes nothing there
+and ends with an error. The steps are the ones in [Set up](README.md#set-up).
+
+On a Linux distribution other than Ubuntu 26.04, `install` says that the
+setup was not tried there. It still works from what it finds: the steps
+depend on the units of the session, not on the name of the distribution.
 
 ## Keys that are not on the YubiKey
 
@@ -320,6 +465,9 @@ that `SSH_ASKPASS` names.
 Make yubihelper that program. Then you get one dialog, with the same "who"
 and "where", and no program can get a signature without it.
 
+On Linux with systemd, [`yubihelper install`](#set-up-the-whole-session-yubihelper-install)
+does steps 1 and 2 for you.
+
 **1. Give yubihelper its second name.** `SSH_ASKPASS` takes a path with no
 arguments. yubihelper works as an askpass when it is started under the name
 `yubihelper-askpass`:
@@ -420,6 +568,9 @@ Two files are written under `~/.local/share` (or `$XDG_DATA_HOME`):
 
 The entry is hidden from the list of applications. It contains the path of
 the binary, so run the command again after you move the binary.
+
+[`yubihelper install`](#set-up-the-whole-session-yubihelper-install) writes
+the same two files on a Wayland desktop.
 
 ## Marks: which `ssh` is this dialog for
 
