@@ -1,6 +1,6 @@
 [package]
 name = "yubihelper"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "SSH agent for YubiKey PIV keys with a touch prompt that shows who is asking"
 license = "MIT"
