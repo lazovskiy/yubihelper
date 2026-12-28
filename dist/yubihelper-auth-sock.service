@@ -1,0 +1,19 @@
+# Written by `yubihelper install`.
+[Unit]
+Description=Make yubihelper the SSH agent of the session
+# The sockets of the other agents each set SSH_AUTH_SOCK for the session as
+# they start. The last one wins, so this unit runs after all of them.
+After=ssh-agent.socket gcr-ssh-agent.socket gpg-agent-ssh.socket
+# Every ordinary service waits for basic.target, and the session bus is one
+# of them. A program that the bus starts (the terminal of GNOME is one) gets
+# the environment the bus was started with. So the variable has to be set
+# before the bus starts.
+DefaultDependencies=no
+Before=basic.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --user set-environment @socket@
+
+[Install]
+WantedBy=basic.target

@@ -99,6 +99,61 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
+/// A directory of the user that a variable may put elsewhere.
+fn user_dir(variable: &str, default: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_dir().join(default))
+}
+
+/// `$XDG_CONFIG_HOME`, where the session manager looks for a user's units.
+pub fn config_home() -> PathBuf {
+    user_dir("XDG_CONFIG_HOME", ".config")
+}
+
+/// `$XDG_DATA_HOME`, where a user's desktop entries and icons live.
+pub fn data_home() -> PathBuf {
+    user_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// The home directory the system has on record for the user, whatever
+/// `HOME` says.
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        // SAFETY: an all-zero `passwd` is a valid value of the type: its
+        // fields are integers and null pointers.
+        let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        // SAFETY: the pointers are to a record, a buffer of the length
+        // given and a result pointer, all alive through the call.
+        let status = unsafe {
+            libc::getpwuid_r(
+                user_id(),
+                &mut record,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < (1 << 20) {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() || record.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: on success `pw_dir` points to a string in `buffer` that
+        // ends with a zero byte.
+        let home = unsafe { std::ffi::CStr::from_ptr(record.pw_dir) };
+        let home = PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes()));
+        return home.is_absolute().then_some(home);
+    }
+}
+
 /// The user this process acts as.
 pub fn user_id() -> u32 {
     // SAFETY: takes no arguments, touches no memory and cannot fail.

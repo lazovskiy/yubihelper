@@ -1,3 +1,4 @@
+# Written by `yubihelper install`. Run it again after you move the binary.
 [Unit]
 Description=SSH agent for YubiKey PIV keys with a touch prompt
 # The touch dialog and the PIN prompt need the graphical session.
@@ -5,7 +6,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/.cargo/bin/yubihelper agent -D
+ExecStart=@program@ agent -D
 Restart=on-failure
 # Neither the agent nor what it starts, its dialogs and `ssh -G`, needs more
 # rights than the service begins with.

@@ -66,7 +66,7 @@ impl Shell {
 }
 
 /// A word both sh and csh read as the text itself.
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
         return text.to_owned();

@@ -13,6 +13,7 @@ pub mod config;
 pub mod daemon;
 pub mod i18n;
 pub mod icon;
+pub mod install;
 pub mod pin;
 pub mod platform;
 pub mod probe;
