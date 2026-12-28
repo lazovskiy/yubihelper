@@ -391,6 +391,7 @@ fn longest_usual_line_fits_the_width_in_every_language() {
         let text = render(&Details {
             key: "YubiKey #12345678 PIV 9a".into(),
             key_fingerprint: "SHA256:g2x0o/z6I1ybGitG7EJi8eT7L7L0rWcFjwntzobCsMY".into(),
+            certificate: None,
             chain: Vec::new(),
             target: Target::Login {
                 user: "root".into(),

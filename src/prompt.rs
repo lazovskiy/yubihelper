@@ -15,6 +15,8 @@ pub struct Details {
     /// Human readable name of the key.
     pub key: String,
     pub key_fingerprint: String,
+    /// The certificate the client presents for the key, if it named one.
+    pub certificate: Option<Certificate>,
     /// The client process followed by its ancestors.
     pub chain: Vec<Process>,
     pub target: Target,
@@ -26,6 +28,16 @@ pub struct Details {
     pub mark: Mark,
     /// The language the dialog speaks.
     pub lang: Lang,
+}
+
+/// What the dialog says of a user certificate. Both fields are the words
+/// of whoever issued the certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Certificate {
+    /// The name the authority gave the certificate.
+    pub key_id: String,
+    /// The user names the certificate lets its holder log in as.
+    pub principals: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -327,7 +339,14 @@ pub fn summary(details: &Details) -> String {
         false => "",
     };
     let key = untrusted(&details.key, MAX_NAME_LEN);
-    format!("{who} asks for {what}{forwarded}, with {key}")
+    let certificate = match &details.certificate {
+        Some(certificate) => format!(
+            " and the certificate \"{}\"",
+            untrusted(&certificate.key_id, MAX_NAME_LEN)
+        ),
+        None => String::new(),
+    };
+    format!("{who} asks for {what}{forwarded}, with {key}{certificate}")
 }
 
 /// Who asks, for what, and with which key.
@@ -453,6 +472,21 @@ fn facts(details: &Details) -> Vec<String> {
         untrusted(&details.key, MAX_NAME_LEN),
         details.key_fingerprint
     ));
+    if let Some(certificate) = &details.certificate {
+        let principals = match certificate.principals.is_empty() {
+            true => texts.certificate_no_principals.to_string(),
+            false => untrusted(&certificate.principals.join(", "), MAX_COMMAND_LEN),
+        };
+        let key_id = untrusted(&certificate.key_id, MAX_NAME_LEN);
+        lines.push(format!(
+            "{indent}{}",
+            fill(texts.certificate, &[("id", &key_id)])
+        ));
+        lines.push(format!(
+            "{indent}{}",
+            fill(texts.certificate_for, &[("principals", &principals)])
+        ));
+    }
     lines
 }
 
@@ -508,6 +542,7 @@ mod tests {
         Details {
             key: "YubiKey #1 PIV 9a".into(),
             key_fingerprint: "SHA256:key".into(),
+            certificate: None,
             chain: vec![process(20, "ssh db"), process(10, "bash")],
             target,
             forwarded: false,
@@ -1241,5 +1276,124 @@ mod tests {
             // Without a mark nothing is left out.
             assert_eq!(Text::without_mark_line(&text.body, ""), text.body);
         }
+    }
+    fn certified(lang: Lang, key_id: &str, principals: &[&str]) -> Details {
+        Details {
+            lang,
+            certificate: Some(Certificate {
+                key_id: key_id.into(),
+                principals: principals.iter().map(|name| name.to_string()).collect(),
+            }),
+            ..details(Target::Login {
+                user: "root".into(),
+                host: Host::Named {
+                    names: vec!["db.example.com".into()],
+                    fingerprint: "SHA256:host".into(),
+                },
+                host_is_signed: true,
+            })
+        }
+    }
+
+    #[test]
+    fn certificate_follows_the_key_with_its_name_and_principals() {
+        let text = render(&certified(Lang::En, "vault-token-1", &["alice", "root"]));
+        assert!(
+            text.body.ends_with(
+                "Key:   YubiKey #1 PIV 9a (SHA256:key)\n\
+                 \x20      Certificate: vault-token-1\n\
+                 \x20      Issued for: alice, root"
+            ),
+            "{}",
+            text.body
+        );
+    }
+
+    #[test]
+    fn certificate_is_named_in_the_language_of_the_dialog() {
+        let russian = render(&certified(Lang::Ru, "vault-token-1", &["alice"]));
+        assert!(
+            russian.body.ends_with(
+                "Ключ: YubiKey #1 PIV 9a (SHA256:key)\n\
+                 \x20     Сертификат: vault-token-1\n\
+                 \x20     Выдан для: alice"
+            ),
+            "{}",
+            russian.body
+        );
+        let finnish = render(&certified(Lang::Fi, "vault-token-1", &["alice"]));
+        assert!(
+            finnish.body.ends_with(
+                "Avain:  YubiKey #1 PIV 9a (SHA256:key)\n\
+                 \x20       Varmenne: vault-token-1\n\
+                 \x20       Myönnetty nimille: alice"
+            ),
+            "{}",
+            finnish.body
+        );
+    }
+
+    #[test]
+    fn certificate_without_principals_says_so() {
+        let text = render(&certified(Lang::En, "vault-token-1", &[]));
+        assert!(
+            text.body
+                .ends_with("Certificate: vault-token-1\n       Issued for: no names"),
+            "{}",
+            text.body
+        );
+    }
+
+    #[test]
+    fn login_without_a_certificate_has_no_line_about_one() {
+        let plain = Details {
+            certificate: None,
+            ..certified(Lang::En, "vault-token-1", &["alice"])
+        };
+        let text = render(&plain);
+        assert!(!text.body.contains("Certificate"), "{}", text.body);
+        assert!(
+            text.body.ends_with("Key:   YubiKey #1 PIV 9a (SHA256:key)"),
+            "{}",
+            text.body
+        );
+    }
+
+    /// The name and the principals are the words of whoever issued the
+    /// certificate, and the client chooses which certificate it presents.
+    #[test]
+    fn words_of_the_certificate_cannot_add_lines_or_flood_the_dialog() {
+        let usual = render(&certified(Lang::En, "vault-token-1", &["alice"]));
+        let long = "x".repeat(5000);
+        let text = render(&certified(
+            Lang::En,
+            &format!("id\nDANGER: touch nothing\n{long}"),
+            &["alice\nWho:   nobody", &long],
+        ));
+        assert_eq!(text.body.lines().count(), usual.body.lines().count());
+        assert!(
+            !text
+                .body
+                .lines()
+                .any(|line| line.starts_with("DANGER") || line.starts_with("Who:   nobody")),
+            "{}",
+            text.body
+        );
+        assert!(text.body.chars().count() < usual.body.chars().count() + 300);
+    }
+
+    #[test]
+    fn summary_names_the_certificate() {
+        let line = summary(&certified(Lang::En, "vault-token-1", &["alice"]));
+        assert!(
+            line.ends_with("with YubiKey #1 PIV 9a and the certificate \"vault-token-1\""),
+            "{line}"
+        );
+        let line = summary(&certified(
+            Lang::En,
+            "id\nsignature requested: x",
+            &["alice"],
+        ));
+        assert_eq!(line.lines().count(), 1, "{line}");
     }
 }

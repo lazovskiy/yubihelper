@@ -1,18 +1,14 @@
 //! OpenSSH host certificates, as far as naming a server needs them.
-//!
-//! Parsed here rather than with `ssh_key::Certificate`: that type refuses a
-//! certificate that is valid forever, which is what `ssh-keygen` issues by
-//! default.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use signature::Verifier;
-use ssh_agent_lib::ssh_encoding::{Decode, Encode};
 use ssh_key::Signature;
 use ssh_key::public::KeyData;
 
-const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
-const CERT_TYPE_HOST: u32 = 2;
+use crate::cert::{self, Certificate};
+
+pub use crate::cert::is_certificate_algorithm;
 
 #[derive(Clone, Debug)]
 pub struct HostCertificate {
@@ -31,71 +27,25 @@ pub struct HostCertificate {
     signature_is_valid: bool,
 }
 
-/// Whether a host key algorithm name denotes a certificate.
-pub fn is_certificate_algorithm(algorithm: &str) -> bool {
-    algorithm.ends_with(CERT_SUFFIX)
-}
-
 impl HostCertificate {
     /// Parses the wire encoding of a certificate; `None` if it is malformed
     /// or of a key type this code does not know.
     pub fn decode(blob: &[u8]) -> Option<Self> {
-        let reader = &mut &blob[..];
-        let algorithm = String::decode(reader).ok()?;
-        let plain_algorithm = algorithm.strip_suffix(CERT_SUFFIX)?;
-        let _nonce = Vec::<u8>::decode(reader).ok()?;
-
-        // The public key follows as the bare fields of its type; every field
-        // of the types below is a length-prefixed string on the wire.
-        let key_fields = match plain_algorithm {
-            "ssh-ed25519" => 1,
-            "ssh-rsa" => 2,
-            name if name.starts_with("ecdsa-sha2-") => 2,
-            _ => return None,
-        };
-        let mut key_blob = Vec::new();
-        plain_algorithm.encode(&mut key_blob).ok()?;
-        for _ in 0..key_fields {
-            Vec::<u8>::decode(reader).ok()?.encode(&mut key_blob).ok()?;
-        }
-        let public_key = decode_key(&key_blob)?;
-
-        let _serial = u64::decode(reader).ok()?;
-        let cert_type = u32::decode(reader).ok()?;
-        let _key_id = Vec::<u8>::decode(reader).ok()?;
-        let principals = {
-            let packed = Vec::<u8>::decode(reader).ok()?;
-            let packed = &mut &packed[..];
-            let mut names = Vec::new();
-            while !packed.is_empty() {
-                names.push(String::decode(packed).ok()?);
-            }
-            names
-        };
-        let valid_after = u64::decode(reader).ok()?;
-        let valid_before = u64::decode(reader).ok()?;
-        let critical_options = Vec::<u8>::decode(reader).ok()?;
-        let _extensions = Vec::<u8>::decode(reader).ok()?;
-        let _reserved = Vec::<u8>::decode(reader).ok()?;
-        let authority = decode_key(&Vec::<u8>::decode(reader).ok()?)?;
-
+        let certificate = Certificate::decode(blob)?;
+        let authority = cert::decode_key(&certificate.authority)?;
         // The authority signs everything that precedes the signature.
-        let signed = &blob[..blob.len() - reader.len()];
-        let signature = Vec::<u8>::decode(reader).ok()?;
-        if !reader.is_empty() {
-            return None;
-        }
-        let signature_is_valid = Signature::try_from(signature.as_slice())
+        let signed = &blob[..certificate.signed_len];
+        let signature_is_valid = Signature::try_from(certificate.signature.as_slice())
             .is_ok_and(|signature| authority.verify(signed, &signature).is_ok());
 
         Some(Self {
-            public_key,
-            principals,
+            public_key: certificate.public_key,
+            principals: certificate.principals,
             authority,
-            is_host_certificate: cert_type == CERT_TYPE_HOST,
-            valid_after,
-            valid_before,
-            has_critical_options: !critical_options.is_empty(),
+            is_host_certificate: certificate.cert_type == cert::TYPE_HOST,
+            valid_after: certificate.valid_after,
+            valid_before: certificate.valid_before,
+            has_critical_options: certificate.has_critical_options,
             signature_is_valid,
         })
     }
@@ -114,12 +64,6 @@ impl HostCertificate {
             && self.valid_after <= now
             && now < self.valid_before
     }
-}
-
-fn decode_key(blob: &[u8]) -> Option<KeyData> {
-    let reader = &mut &blob[..];
-    let key = KeyData::decode(reader).ok()?;
-    reader.is_empty().then_some(key)
 }
 
 #[cfg(test)]

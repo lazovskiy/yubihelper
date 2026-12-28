@@ -143,6 +143,11 @@ pub struct Texts {
     pub what_other: &'static str,
     pub forwarded: &'static str,
     pub key: &'static str,
+    /// `{id}`.
+    pub certificate: &'static str,
+    /// `{principals}`.
+    pub certificate_for: &'static str,
+    pub certificate_no_principals: &'static str,
     /// `{key}`, `{device}`.
     pub pin_request: &'static str,
     /// `{tries}`.
@@ -156,7 +161,7 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 41] {
+    pub fn all(&self) -> [&'static str; 44] {
         [
             self.title_touch,
             self.title_pin,
@@ -192,6 +197,9 @@ impl Texts {
             self.what_other,
             self.forwarded,
             self.key,
+            self.certificate,
+            self.certificate_for,
+            self.certificate_no_principals,
             self.pin_request,
             self.pin_wrong,
             self.pin_empty,
@@ -238,6 +246,9 @@ static EN: Texts = Texts {
     what_other: "signature of arbitrary data, {len} bytes",
     forwarded: "the request came through a forwarded agent",
     key: "Key:   ",
+    certificate: "Certificate: {id}",
+    certificate_for: "Issued for: {principals}",
+    certificate_no_principals: "no names",
     pin_request: "Enter the PIN of the key {key} (YubiKey #{device}).",
     pin_wrong: "wrong PIN, tries left: {tries}",
     pin_empty: "The PIN cannot be empty",
@@ -282,6 +293,9 @@ static RU: Texts = Texts {
     what_other: "подпись произвольных данных, {len} байт",
     forwarded: "запрос пришёл через проброшенный агент",
     key: "Ключ: ",
+    certificate: "Сертификат: {id}",
+    certificate_for: "Выдан для: {principals}",
+    certificate_no_principals: "имён нет",
     pin_request: "Введите PIN для ключа {key} (YubiKey #{device}).",
     pin_wrong: "неверный PIN, осталось попыток: {tries}",
     pin_empty: "PIN не может быть пустым",
@@ -326,6 +340,9 @@ static FI: Texts = Texts {
     what_other: "mielivaltaisten tietojen allekirjoitus, {len} tavua",
     forwarded: "pyyntö tuli välitetyn agentin kautta",
     key: "Avain:  ",
+    certificate: "Varmenne: {id}",
+    certificate_for: "Myönnetty nimille: {principals}",
+    certificate_no_principals: "ei nimiä",
     pin_request: "Anna avaimen {key} PIN-koodi (YubiKey #{device}).",
     pin_wrong: "väärä PIN-koodi, yrityksiä jäljellä: {tries}",
     pin_empty: "PIN-koodi ei voi olla tyhjä",

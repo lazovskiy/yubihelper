@@ -432,10 +432,12 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         fallbacks: upstream::fallbacks(|name| std::env::var_os(name)),
         dialog: Dialog::new(platform::builtin_dialog("confirm")),
     };
-    let agent = Agent::with_upstream(
+    let agent = Agent::with_certificates(
         Arc::new(token(config, options.life)?.with_language(lang)),
         settings,
         upstream,
+        // Where `ssh` and `ssh-add` look for the certificate of a key.
+        platform::home_dir().join(".ssh"),
     );
     // Starting twice gives the same agent: a shell profile can start it
     // without asking whether another shell already has. A foreground agent

@@ -549,6 +549,56 @@ that agent.
   seen asking. yubihelper asks as well, with the red line. Set `confirm` to
   `"forwarded"` or `"never"` to keep only the question of that agent.
 
+## Certificates
+
+An SSH user certificate is a file that an authority issues for your public
+key, for example HashiCorp Vault. A server that trusts the authority lets you
+in with it, and nobody has to put your key in `authorized_keys`.
+
+yubihelper offers the certificates of your YubiKey keys by itself. Put the
+file in `~/.ssh`, with a name that ends in `-cert.pub`:
+
+```console
+$ ssh-add -L | grep 'PIV 9a' > ~/.ssh/id_ecdsa_yk1.pub
+$ vault write -field=signed_key ssh-client-signer/sign/my-role \
+      public_key=@$HOME/.ssh/id_ecdsa_yk1.pub > ~/.ssh/id_ecdsa_yk1-cert.pub
+$ ssh-add -l
+256 SHA256:Zk3vQ0...  YubiKey #12345678 PIV 9a (ECDSA)
+256 SHA256:Zk3vQ0...  YubiKey #12345678 PIV 9a (ECDSA-CERT)
+$ ssh db.example.com
+```
+
+Nothing is needed in `~/.ssh/config`. The names of the Vault mount and the
+role above are examples.
+
+| Question | Answer |
+|---|---|
+| Which files are read? | Every `~/.ssh/*-cert.pub`. The rest of the name does not matter. |
+| Which certificates are offered? | User certificates that are issued for a key on the YubiKey and are valid now. An expired one is left out. |
+| When is a new file noticed? | At once. yubihelper reads the directory each time a client asks for the keys, so you do not restart anything after Vault issues a new certificate. |
+| Who signs? | The YubiKey, with the PIN and the touch, as for a login without a certificate. |
+| Does it work on a host I forward the agent to? | Yes. The certificate comes from the agent, so that host needs no file. |
+
+The dialog names the certificate of a login under the key:
+
+```
+Key:   YubiKey #12345678 PIV 9a (SHA256:Zk3vQ0...)
+       Certificate: vault-alice-1f3a
+       Issued for: alice, root
+```
+
+The two lines are there also when `ssh` takes the certificate from a file that you
+named with `CertificateFile`.
+
+If a server refuses the certificate, look at what is in it:
+
+```console
+$ ssh-keygen -L -f ~/.ssh/id_ecdsa_yk1-cert.pub
+```
+
+`Valid:` must include the present time, and `Principals:` must have the user
+name you log in with.
+
 ## Icon
 
 The dialogs carry the icon of the program: a key with its touch pad lit. On
@@ -690,8 +740,9 @@ dialog is then the only notice you get.
 - **Key types:** RSA 1024/2048 and ECDSA P-256/P-384. The `yubikey` crate
   that yubihelper is built on does not support RSA 3072/4096 or Ed25519.
 - **RSA signatures:** `rsa-sha2-256` and `rsa-sha2-512` only. No SHA-1.
-- **Certificates:** SSH user certificates for the YubiKey keys are not
-  offered.
+- **Certificates:** only the files `~/.ssh/*-cert.pub` are looked at, see
+  [Certificates](#certificates). `ssh-add` cannot hand a certificate for a
+  YubiKey key to yubihelper.
 - **YubiKey 5 or newer.** The serial number is read with a command that
   older firmware does not have.
 - **The built-in dialogs are ordinary windows.** Another program can imitate
