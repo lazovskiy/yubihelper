@@ -40,36 +40,91 @@ pub struct SshConfig {
 #[derive(Debug, Default)]
 struct Block {
     /// `None`: the block applies to no host that can be named here.
-    patterns: Option<Vec<String>>,
+    hosts: Option<HostLine>,
     host_name: Option<String>,
     host_key_alias: Option<String>,
     port: Option<String>,
 }
 
-impl Block {
-    fn of(patterns: Option<Vec<String>>) -> Self {
-        Self {
-            patterns,
-            ..Self::default()
+/// The patterns of a `Host` line.
+#[derive(Clone, Debug, Default)]
+struct HostLine {
+    including: Vec<String>,
+    /// Those written with `!`, without it.
+    excluding: Vec<String>,
+}
+
+impl HostLine {
+    fn of(patterns: &[String]) -> Self {
+        let mut line = Self::default();
+        for pattern in patterns {
+            match pattern.strip_prefix('!') {
+                Some(excluded) => line.excluding.push(excluded.to_string()),
+                None => line.including.push(pattern.clone()),
+            }
         }
+        line
     }
 
-    /// Whether the `Host` line covers `name`: one of its patterns matches
-    /// and none of those that start with `!` does.
+    /// The line for the lines of a file before its first `Host`.
+    fn every_host() -> Self {
+        Self::of(&["*".to_string()])
+    }
+
+    /// The line is a list of names: it covers these and nothing else.
+    fn is_a_list_of_names(&self) -> bool {
+        self.excluding.is_empty() && !self.including.iter().any(|p| is_pattern(p))
+    }
+
+    /// Whether the line covers `name`: one of its patterns matches and
+    /// none of those written with `!` does.
     fn covers(&self, name: &str) -> bool {
-        let Some(patterns) = &self.patterns else {
-            return false;
-        };
-        let (excluding, including): (Vec<&str>, Vec<&str>) = patterns
-            .iter()
-            .map(String::as_str)
-            .partition(|pattern| pattern.starts_with('!'));
-        !excluding
-            .iter()
-            .any(|pattern| wildcard_matches(&pattern[1..], name))
-            && including
-                .iter()
-                .any(|pattern| wildcard_matches(pattern, name))
+        let matches = |pattern: &String| glob(pattern.as_bytes(), name.as_bytes());
+        !self.excluding.iter().any(matches) && self.including.iter().any(matches)
+    }
+}
+
+fn is_pattern(word: &str) -> bool {
+    word.contains(['*', '?'])
+}
+
+/// Whether `text` fits `pattern`, where `*` stands for any run of bytes
+/// and `?` for one. Nothing is allocated: a large configuration asks this
+/// for every host and every line with patterns.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    // Where to resume when the text stops fitting: after the last `*`,
+    // with one more byte of the text given to it.
+    let mut resume: Option<(usize, usize)> = None;
+    let (mut p, mut t) = (0, 0);
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                resume = Some((p + 1, t));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match resume {
+                Some((after_star, taken)) => {
+                    resume = Some((after_star, taken + 1));
+                    p = after_star;
+                    t = taken + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+impl Block {
+    fn of(hosts: Option<HostLine>) -> Self {
+        Self {
+            hosts,
+            ..Self::default()
+        }
     }
 }
 
@@ -81,7 +136,7 @@ impl SshConfig {
         let mut seen = HashSet::new();
         for file in files {
             // Lines before the first `Host` are for every host.
-            blocks.push(Block::of(Some(vec!["*".to_string()])));
+            blocks.push(Block::of(Some(HostLine::every_host())));
             let directory = file.parent().unwrap_or(Path::new("/"));
             read(file, directory, 0, &mut seen, &mut blocks);
         }
@@ -90,16 +145,44 @@ impl SshConfig {
 
     fn of(blocks: &[Block]) -> Self {
         let mut config = Self::default();
+        // Most blocks are a list of names, and a host is looked up in
+        // those by its name. Only the blocks with patterns are asked about
+        // every host: asking all of them is the square of a configuration
+        // with thousands of hosts.
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut with_patterns: Vec<usize> = Vec::new();
+        for (at, block) in blocks.iter().enumerate() {
+            match &block.hosts {
+                Some(line) if line.is_a_list_of_names() => {
+                    for name in &line.including {
+                        let blocks_of_name = by_name.entry(name).or_default();
+                        if blocks_of_name.last() != Some(&at) {
+                            blocks_of_name.push(at);
+                        }
+                    }
+                }
+                Some(_) => with_patterns.push(at),
+                None => {}
+            }
+        }
         let mut names: Vec<&String> = blocks
             .iter()
-            .filter_map(|block| block.patterns.as_ref())
-            .flatten()
-            .filter(|pattern| !pattern.starts_with('!') && !pattern.contains(['*', '?']))
+            .filter_map(|block| block.hosts.as_ref())
+            .flat_map(|line| &line.including)
+            .filter(|name| !is_pattern(name))
             .collect();
         names.sort();
         names.dedup();
         for name in names {
-            let of_host = || blocks.iter().filter(|block| block.covers(name));
+            // The blocks of the host, in the order of the files.
+            let mut of_host: Vec<usize> = with_patterns
+                .iter()
+                .copied()
+                .filter(|&at| blocks[at].hosts.as_ref().is_some_and(|l| l.covers(name)))
+                .chain(by_name.get(name.as_str()).into_iter().flatten().copied())
+                .collect();
+            of_host.sort_unstable();
+            let of_host = || of_host.iter().map(|&at| &blocks[at]);
             // An unknown token leaves the name unknown: `ssh` would use
             // this very value, not one further down.
             let host_name = match of_host().find_map(|block| block.host_name.as_ref()) {
@@ -202,20 +285,20 @@ fn read(
         if keyword == "include" {
             // What follows the line belongs to the same hosts as what
             // precedes it, whatever the included files open.
-            let patterns = blocks.last().and_then(|block| block.patterns.clone());
+            let hosts = blocks.last().and_then(|block| block.hosts.clone());
             for pattern in &arguments {
                 for included in included_files(directory, pattern) {
                     read(&included, directory, depth + 1, seen, blocks);
                 }
             }
-            blocks.push(Block::of(patterns));
+            blocks.push(Block::of(hosts));
             continue;
         }
         let Some(block) = blocks.last_mut() else {
             return;
         };
         match keyword.as_str() {
-            "host" => blocks.push(Block::of(Some(arguments))),
+            "host" => blocks.push(Block::of(Some(HostLine::of(&arguments)))),
             "match" => blocks.push(Block::of(None)),
             "hostname" if block.host_name.is_none() => block.host_name = first(),
             "hostkeyalias" if block.host_key_alias.is_none() => block.host_key_alias = first(),
@@ -633,5 +716,39 @@ mod tests {
                 "{alias}"
             );
         }
+    }
+
+    /// A configuration the size of a company's inventory: thousands of
+    /// hosts, a few lines each, and a handful of lines with patterns.
+    fn large_configuration(hosts: usize) -> String {
+        let mut text =
+            String::from("Host *.corp !open.corp\n  Port 2222\nHost 10.*\n  User root\n");
+        for i in 0..hosts {
+            text.push_str(&format!(
+                "Host node-{i} node-{i}.corp\n  HostName 10.{}.{}.{}\n  User admin\n  ProxyJump bastion\n",
+                i / 65536,
+                i / 256 % 256,
+                i % 256
+            ));
+        }
+        text
+    }
+
+    #[test]
+    fn a_large_configuration_is_read_in_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        std::fs::write(&file, large_configuration(6000)).unwrap();
+        let started = std::time::Instant::now();
+        let config = SshConfig::load(&[file]);
+        let took = started.elapsed();
+        assert_eq!(
+            config.with_aliases(&names(&["[10.0.23.111]:2222"])),
+            names(&["node-5999.corp ([10.0.23.111]:2222)"]),
+        );
+        eprintln!("large configuration: {took:?}");
+        // Far above what it takes, far below what reading every host
+        // against every block takes.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 }

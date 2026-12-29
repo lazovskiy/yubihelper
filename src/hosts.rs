@@ -788,4 +788,33 @@ mod tests {
             HostMatch::KnownHashed
         );
     }
+
+    #[test]
+    fn hashed_name_is_found_among_thousands_of_hosts_in_a_moment() {
+        use crate::sshconfig::SshConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let mut text = String::from("Host *.corp\n  Port 2222\n");
+        for i in 0..6000 {
+            text.push_str(&format!(
+                "Host node-{i} node-{i}.corp\n  HostName 10.0.{}.{}\n",
+                i / 256,
+                i % 256
+            ));
+        }
+        std::fs::write(&file, text).unwrap();
+        let known = host_keys(&format!(
+            "{} {KEY_A}\n",
+            hashed("[10.0.23.111]:2222", b"salt-salt-salt-salt!")
+        ));
+
+        let started = std::time::Instant::now();
+        let config = SshConfig::load(&[file]);
+        let found = known.lookup(&key(KEY_A), config.candidates());
+        let took = started.elapsed();
+        assert_eq!(found, HostMatch::Named(names(&["[10.0.23.111]:2222"])));
+        eprintln!("reading and looking up: {took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
 }
