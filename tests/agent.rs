@@ -1792,3 +1792,158 @@ async fn cancelled_pin_dialog_refuses_the_request_without_a_touch_dialog() {
     assert!(harness.token.pins.lock().unwrap().is_empty());
     assert!(harness.dialogs().is_empty());
 }
+
+/// The dialog of the `ssh` that a jump starts for the jump host, the one
+/// with `-W`, or of the `ssh` the user ran, for the destination.
+fn dialog_of_hop(dialogs: &[(u32, String)], jump_host: bool) -> &str {
+    let found: Vec<&str> = dialogs
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .filter(|text| {
+            let client = text.lines().find(|line| line.starts_with("Кто:")).unwrap();
+            client.contains(" -W ") == jump_host
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{dialogs:#?}");
+    found[0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialog_for_a_jump_host_says_where_the_client_goes_on() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+
+    // The same server plays both roles under two names.
+    run(harness.command("ssh").args([
+        "-F",
+        "ssh_config",
+        "-J",
+        &format!("localhost:{port}"),
+        "-p",
+        &port,
+        "127.0.0.1",
+        "true",
+    ]))
+    .await
+    .expect("login through the jump host succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2, "one dialog per hop");
+    let jump = dialog_of_hop(&dialogs, true);
+    assert!(jump.contains("\n      дальше: 127.0.0.1\n"), "{jump}");
+    let destination = dialog_of_hop(&dialogs, false);
+    assert!(!destination.contains("дальше:"), "{destination}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn port_given_after_the_host_confirms_the_hashed_name() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let port = server.port.to_string();
+
+    run(harness
+        .command("ssh")
+        .args(["-F", "ssh_config", "localhost", "-p", &port, "true"]))
+    .await
+    .expect("login succeeds");
+
+    let text = only_dialog(&harness);
+    let expected = format!("Куда: {}@[localhost]:{port}", current_user());
+    assert!(
+        text.contains(&expected),
+        "expected {expected:?} in:\n{text}"
+    );
+}
+
+/// A configuration that gives the server of the harness the name `app`,
+/// for `ssh -F`. The path is absolute: that is the file the agent reads.
+fn config_with_an_alias(harness: &Harness, server: &Server) -> String {
+    let file = harness.path("ssh_config_with_alias");
+    std::fs::write(
+        &file,
+        format!(
+            "Include {}\nHost app\n  HostName 127.0.0.1\n  Port {}\n",
+            harness.path("ssh_config").display(),
+            server.port
+        ),
+    )
+    .unwrap();
+    file.to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_under_a_hashed_name_is_named_by_the_alias_of_ssh_config() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let config = config_with_an_alias(&harness, &server);
+
+    // Nothing on the command line is a name `known_hosts` has: the key is
+    // recorded under the hash of `[127.0.0.1]:port`.
+    run(harness.command("ssh").args(["-F", &config, "app", "true"]))
+        .await
+        .expect("login succeeds");
+
+    let text = only_dialog(&harness);
+    let expected = format!(
+        "Куда: {}@app ([127.0.0.1]:{})\n",
+        current_user(),
+        server.port
+    );
+    assert!(
+        text.contains(&expected),
+        "expected {expected:?} in:\n{text}"
+    );
+    assert!(text.contains("есть в known_hosts"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_behind_a_jump_host_has_the_name_the_user_typed() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    let Some(server) = Server::start(&harness).await else {
+        return;
+    };
+    let config = config_with_an_alias(&harness, &server);
+
+    run(harness.command("ssh").args([
+        "-F",
+        &config,
+        "-J",
+        &format!("localhost:{}", server.port),
+        "app",
+        "true",
+    ]))
+    .await
+    .expect("login through the jump host succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2, "one dialog per hop");
+    let jump = dialog_of_hop(&dialogs, true);
+    assert!(jump.contains("\n      дальше: app (127.0.0.1)\n"), "{jump}");
+}

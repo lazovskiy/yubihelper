@@ -111,6 +111,9 @@ pub struct HostsConfig {
     pub known_hosts: Vec<PathBuf>,
     /// Run `ssh -G` to resolve aliases from `ssh_config` into host names.
     pub resolve_with_ssh: bool,
+    /// Files whose hosts are tried against the hashed names of
+    /// `known_hosts` and whose aliases are shown next to an address.
+    pub ssh_config: Vec<PathBuf>,
 }
 
 impl Default for HostsConfig {
@@ -118,6 +121,10 @@ impl Default for HostsConfig {
         Self {
             known_hosts: vec![PathBuf::from("~/.ssh/known_hosts")],
             resolve_with_ssh: true,
+            ssh_config: vec![
+                PathBuf::from("~/.ssh/config"),
+                PathBuf::from("/etc/ssh/ssh_config"),
+            ],
         }
     }
 }
@@ -159,6 +166,14 @@ impl Config {
     pub fn known_hosts(&self) -> Vec<PathBuf> {
         self.hosts
             .known_hosts
+            .iter()
+            .map(|p| expand_home(p))
+            .collect()
+    }
+
+    pub fn ssh_config(&self) -> Vec<PathBuf> {
+        self.hosts
+            .ssh_config
             .iter()
             .map(|p| expand_home(p))
             .collect()
@@ -297,5 +312,25 @@ mod tests {
     #[test]
     fn unknown_keys_are_rejected() {
         assert!(toml::from_str::<Config>("sokcet = \"/tmp/x\"").is_err());
+    }
+
+    #[test]
+    fn ssh_config_files_are_the_users_then_the_systems_unless_told_otherwise() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            config.ssh_config(),
+            [
+                platform::home_dir().join(".ssh/config"),
+                PathBuf::from("/etc/ssh/ssh_config")
+            ]
+        );
+        let none: Config = toml::from_str("[hosts]\nssh_config = []\n").unwrap();
+        assert!(none.ssh_config().is_empty());
+        let own: Config =
+            toml::from_str("[hosts]\nssh_config = [\"~/work/ssh_config\"]\n").unwrap();
+        assert_eq!(
+            own.ssh_config(),
+            [platform::home_dir().join("work/ssh_config")]
+        );
     }
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
+use crate::hosts;
 use crate::i18n::{Lang, fill};
 use crate::peer::Process;
 use crate::tags::Mark;
@@ -442,6 +443,15 @@ fn facts(details: &Details) -> Vec<String> {
             }
             if identified && !host_is_signed {
                 lines.push(format!("{indent}{}", texts.host_unsigned));
+            }
+            // Where the client says it goes from there. Its own words,
+            // like the command line above.
+            let onward: Vec<String> = hosts::onward(&details.chain)
+                .iter()
+                .map(|host| untrusted(host, MAX_NAME_LEN))
+                .collect();
+            if !onward.is_empty() {
+                lines.push(format!("{indent}{}{}", texts.onward, onward.join(" → ")));
             }
         }
         Target::Signature { namespace } => {
@@ -1395,5 +1405,81 @@ mod tests {
             &["alice"],
         ));
         assert_eq!(line.lines().count(), 1, "{line}");
+    }
+
+    fn login_through(lang: Lang, cmdlines: &[&str]) -> Details {
+        Details {
+            key: "YubiKey #1 PIV 9a".into(),
+            key_fingerprint: "SHA256:key".into(),
+            certificate: None,
+            chain: cmdlines
+                .iter()
+                .enumerate()
+                .map(|(i, cmdline)| process(30 - i as u32, cmdline))
+                .collect(),
+            target: Target::Login {
+                user: "alice".into(),
+                host: Host::Named {
+                    names: vec!["a.example.com".into()],
+                    fingerprint: "SHA256:host".into(),
+                },
+                host_is_signed: true,
+            },
+            forwarded: false,
+            touch_timeout: Duration::from_millis(14_400),
+            mark: Mark::Unused,
+            lang,
+        }
+    }
+
+    #[test]
+    fn login_to_a_jump_host_says_where_the_client_goes_on() {
+        let chain = [
+            "ssh -W [b]:22 a",
+            "ssh -J a -W [target]:22 b",
+            "ssh -J a,b target",
+        ];
+        let lines = |lang| -> Vec<String> {
+            render(&login_through(lang, &chain))
+                .body
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        // Under the host, with the indent of what continues a fact.
+        let ru = lines(Lang::Ru);
+        let at = ru
+            .iter()
+            .position(|l| l == "Куда: alice@a.example.com")
+            .unwrap();
+        assert!(ru[at + 1].contains("SHA256:host"), "{ru:#?}");
+        assert_eq!(ru[at + 2], "      дальше: b → target");
+        assert!(lines(Lang::En).contains(&"       then on to: b → target".to_string()));
+        assert!(lines(Lang::Fi).contains(&"        sieltä edelleen: b → target".to_string()));
+    }
+
+    #[test]
+    fn login_that_is_no_jump_has_no_line_about_going_on() {
+        for chain in [&["ssh a", "bash"][..], &["ssh -J a target", "bash"][..]] {
+            for lang in [Lang::En, Lang::Ru, Lang::Fi] {
+                let body = render(&login_through(lang, chain)).body;
+                assert!(!body.contains(lang.texts().onward.trim()), "{body}");
+                assert!(!body.contains('→'), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_to_go_on_to_cannot_fake_a_line_of_the_dialog() {
+        let mut details = login_through(Lang::En, &["ssh -W placeholder a", "bash"]);
+        details.chain[0].cmdline[2] = format!("[db\nWhere: root@bank]:22{}", "x".repeat(200));
+        let body = render(&details).body;
+        let line = body
+            .lines()
+            .find(|line| line.contains("then on to: "))
+            .expect("the line is there");
+        // One line, bounded like every name that comes from the client.
+        assert!(line.chars().count() < 100, "{line}");
+        assert_eq!(body.lines().filter(|l| l.starts_with("Where: ")).count(), 1);
     }
 }

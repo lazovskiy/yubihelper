@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use ssh_key::PublicKey;
 use tokio::signal::unix::{SignalKind, signal};
 
-use yubihelper::agent::{self, Agent, Settings};
+use yubihelper::agent::{self, Agent, Files, Settings};
 use yubihelper::askpass;
 use yubihelper::config::{Config, PinDialog};
 use yubihelper::daemon::{self, Fork, Shell};
@@ -436,12 +436,15 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         dialog: Dialog::new(platform::builtin_dialog("confirm")),
     };
     let token = Arc::new(token(config, options.life)?.with_language(lang));
-    let agent = Agent::with_certificates(
+    let agent = Agent::with_files(
         token.clone(),
         settings,
         upstream,
-        // Where `ssh` and `ssh-add` look for the certificate of a key.
-        platform::home_dir().join(".ssh"),
+        Files {
+            // Where `ssh` and `ssh-add` look for the certificate of a key.
+            certificates: Some(platform::home_dir().join(".ssh")),
+            ssh_config: config.ssh_config(),
+        },
     );
     // Starting twice gives the same agent: a shell profile can start it
     // without asking whether another shell already has. A foreground agent

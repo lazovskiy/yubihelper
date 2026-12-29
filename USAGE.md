@@ -736,6 +736,7 @@ touch_delay_ms = 250     # for keys with the "cached" touch policy
 
 [hosts]
 known_hosts = ["~/.ssh/known_hosts"]
+ssh_config = ["~/.ssh/config", "/etc/ssh/ssh_config"]  # default; []: do not read them
 resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 
 [policy]
@@ -748,6 +749,33 @@ refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch"
 socket = "auto"          # default: look for it; or a path; or "none": no other agent
 confirm = "always"       # default; also: "forwarded", "never"
 ```
+
+### `hosts`: how the server gets its name
+
+The dialog names the server by its host key, looked up in the files of
+`known_hosts`. The other two keys help when that is not enough.
+
+`ssh_config` lists the files where you give your hosts names. yubihelper
+reads the `Host`, `HostName`, `HostKeyAlias`, `Port` and `Include` lines
+there, for two things:
+
+- **To name a host whose line in `known_hosts` is hashed.** This is the
+  default on Debian and Ubuntu. The hosts of these files are tried against
+  the hash. It helps most with programs that are not `ssh` and have no host
+  name on their command line.
+- **To show your alias next to an address.** With `Host prod-app` and
+  `HostName 10.12.0.109` in the file, the dialog says
+  `prod-app (10.12.0.109)` and not only the address.
+
+A client started with `ssh -F /path/to/file` has that file read too, when
+the path is absolute. `Match` blocks are not read.
+
+`resolve_with_ssh` lets yubihelper run `ssh -G host` for the hosts on the
+command line of the client, when the two sources above did not give the
+name. `ssh` reads its configuration in full, `Match` blocks included.
+
+[How the server gets its name](HOW_IT_WORKS.md#how-the-server-gets-its-name)
+has the whole order and what each line of the dialog can be trusted for.
 
 ### `refuse`: which requests are refused
 

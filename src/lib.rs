@@ -31,6 +31,7 @@ mod hostcert;
 mod hosts;
 mod peer;
 mod request;
+mod sshconfig;
 mod usercert;
 mod wire;
 
