@@ -37,6 +37,8 @@ possible:
   they refuse each other when their protocol versions differ. The Dockerfile
   pins 2.4.1, the version in Ubuntu 26.04. To build another version, use
   `--build-arg PCSC_TAG=... --build-arg PCSC_COMMIT=...`.
+- **No D-Bus library.** The program speaks D-Bus to logind by itself (the
+  `zbus` crate, Linux only), so there is no `libdbus` to link or to install.
 - **Only glibc stays dynamic:** `libc`, `libm`, `libdl`, `libpthread`.
 - **Why the binary is not fully static.** The dialogs load Wayland or X11,
   xkbcommon and the OpenGL driver at run time. A static binary cannot load
@@ -64,6 +66,10 @@ cargo test
 Nothing in the test suite touches a YubiKey. The PC/SC connection and
 `probe` are only tried by hand.
 
+`tests/session.rs` needs the program `dbus-daemon` (package `dbus-daemon` on
+Ubuntu). It starts a bus of its own and does not touch the buses of the
+machine.
+
 | File | What it does |
 |---|---|
 | `tests/agent.rs` | Runs the agent with a software token, and a script in place of the dialog. It uses the real `ssh`, `ssh-add`, `ssh-keygen` and a throwaway `sshd`. It also covers the marks through `Match exec`. |
@@ -73,7 +79,9 @@ Nothing in the test suite touches a YubiKey. The PC/SC connection and
 | `tests/upstream.rs` | Puts the agent in front of a real `ssh-agent` that holds software keys. |
 | `tests/askpass.rs` | Has that `ssh-agent` ask about a key added with `ssh-add -c`, through a script that hands the question to the test. It also starts the real binary as `yubihelper-askpass`: with no display, and with a stand-in for the session manager that names one. |
 | `tests/certificates.rs` | Has `ssh-keygen` issue certificates for the key of a software token. It checks which of them the agent offers, and logs in to a throwaway `sshd` that trusts the authority and no key. |
+| `tests/session.rs` | Starts a `dbus-daemon` of its own and takes the name of logind on it. It checks which signals of logind make the agent forget the PIN. Linux only. |
 | `tests/install.rs` | Starts the real binary as `yubihelper install` in a home directory of its own, with a stand-in for `systemctl` that keeps which units are turned on. |
+| `src/token/watch.rs` | Checks, for a series of looks at the card readers, which of them mean that a card may have left. The PC/SC service itself is not part of the test. |
 | `src/token/card.rs` | Checks the commands sent to the card, byte by byte, against a scripted card. |
 
 To look at the dialogs as images:

@@ -18,6 +18,8 @@ pub mod pin;
 pub mod platform;
 pub mod probe;
 pub mod prompt;
+#[cfg(target_os = "linux")]
+pub mod session;
 pub mod tags;
 pub mod token;
 pub mod ui;

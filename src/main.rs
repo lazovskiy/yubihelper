@@ -21,8 +21,11 @@ use yubihelper::pin::{self, PinCache, PinEntry, PinLife};
 use yubihelper::platform;
 use yubihelper::probe;
 use yubihelper::prompt::{self, Dialog};
+#[cfg(target_os = "linux")]
+use yubihelper::session;
 use yubihelper::tags;
 use yubihelper::token::piv::{PivToken, slot_name};
+use yubihelper::token::{Token, watch};
 use yubihelper::ui;
 use yubihelper::upstream::{self, FORMER_SOCKET_VARIABLE, Upstream};
 
@@ -432,8 +435,9 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         fallbacks: upstream::fallbacks(|name| std::env::var_os(name)),
         dialog: Dialog::new(platform::builtin_dialog("confirm")),
     };
+    let token = Arc::new(token(config, options.life)?.with_language(lang));
     let agent = Agent::with_certificates(
-        Arc::new(token(config, options.life)?.with_language(lang)),
+        token.clone(),
         settings,
         upstream,
         // Where `ssh` and `ssh-add` look for the certificate of a key.
@@ -503,6 +507,13 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         }
     }
 
+    // Started here and not earlier: a thread does not follow the agent into
+    // the background.
+    let pulled_out = token.clone();
+    if let Err(e) = watch::forget_when_a_card_leaves(move || pulled_out.forget()) {
+        log::warn!("the PIN will outlive a YubiKey that is pulled out: {e}");
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -510,6 +521,8 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
     let result = runtime.block_on(async {
         let listener = agent::listen(listener)?;
         log::info!("listening on {}", path.display());
+        #[cfg(target_os = "linux")]
+        tokio::spawn(session::forget_when_locked(move || token.forget()));
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut hangup = signal(SignalKind::hangup())?;

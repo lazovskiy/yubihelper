@@ -32,8 +32,9 @@ button. It cannot touch your key.
 - **It starts like `ssh-agent`.** `eval $(yubihelper agent)`, with the
   options you know: `-a`, `-D`, `-k`, `-t`. Starting it twice does no harm.
 - **It is careful with the PIN.** The PIN goes only to the key you typed it
-  for. It is wiped from memory after eight hours. If the dialog cannot be
-  shown, the agent refuses to sign.
+  for. It is wiped from memory after eight hours, and as soon as you pull the
+  YubiKey out. On Linux it is also wiped when you lock the screen or the
+  computer goes to sleep. If the dialog cannot be shown, the agent refuses to sign.
 
 Your keys stay where they are: the same PIV slots on the YubiKey, the same
 public keys on the servers.
