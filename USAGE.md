@@ -97,6 +97,46 @@ after you change keys or the PIN with another tool. Two things to know:
 - If a signature is still waiting for a touch when you run `ssh-add -D`, the
   PIN typed for that signature is not remembered either.
 
+### When the PIN is forgotten
+
+yubihelper remembers the PIN so that you type it once. It forgets the PIN:
+
+| When | Why |
+|---|---|
+| `pin_cache_ttl` is over (eight hours unless you change it) | The time is counted from when you typed the PIN, and it runs while the computer sleeps. |
+| You pull the YubiKey out | A key that was away must prove again that you are the one who holds it. |
+| The agent loses the PC/SC service (`pcscd` stopped or was restarted) | While the service is away, the agent cannot see whether the key was pulled out. |
+| You lock the screen (Linux) | Whoever comes to a locked computer is not known to be you. |
+| The computer goes to sleep (Linux) | The same. |
+| You run `ssh-add -D` | You asked for it. |
+| The agent stops | The PIN is only kept in memory. |
+
+Example: you log in, type the PIN and touch the key. You pull the key out to
+go for lunch and plug it in when you are back. The next `ssh` asks for the
+PIN again.
+
+The agent watches every card reader, not only the YubiKey. If you take a
+smart card out of another reader, the PIN is forgotten too.
+
+The agent learns about the lock and the sleep from `systemd-logind`, over
+the system bus. It needs no extra program or library for that. What it hears:
+
+- GNOME and KDE tell logind when the screen is locked. Other desktops may
+  not: check with `loginctl show-session -p LockedHint` while the screen is
+  locked. If it says `no`, the lock does not reach the agent.
+- `loginctl lock-session` makes the agent forget the PIN on any desktop.
+- Sessions of other users change nothing.
+
+To see what the agent heard, run it with `RUST_LOG=info`:
+
+```
+watching logind for a locked session and for sleep
+the session is locked: the PIN is forgotten
+```
+
+On macOS the agent does not notice the lock or the sleep. There the PIN is
+forgotten by time, when the key is pulled out, and by `ssh-add -D`.
+
 ## Set up the whole session: `yubihelper install`
 
 `yubihelper install` sets the agent up on a Linux desktop with systemd.
@@ -685,7 +725,7 @@ The file is `~/.config/yubihelper/config.toml`. Every key is optional.
 socket = "~/.yubihelper/agent.sock"
 serial = 12345678        # which YubiKey, when several are connected
 slots = ["9a"]           # the keys to offer; default: every slot that has a certificate
-pin_cache_ttl = "8h"     # counted from when the PIN was typed: seconds, a span, or "forever" (until exit or `ssh-add -D`); default "8h"; 0: ask every time
+pin_cache_ttl = "8h"     # counted from when the PIN was typed: seconds, a span, or "forever" (until exit, `ssh-add -D`, or the YubiKey is pulled out); default "8h"; 0: ask every time
 
 [dialog]
 # The touch dialog. Default: the built-in one. You can name another program

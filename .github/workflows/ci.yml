@@ -26,12 +26,13 @@ jobs:
       - uses: actions/checkout@v7
 
       # PC/SC headers for the build; OpenSSH for the tests that log in to a
-      # throwaway sshd; a software Vulkan driver for the dialog tests.
+      # throwaway sshd; a message bus for the tests that play logind; a
+      # software Vulkan driver for the dialog tests.
       - name: Install system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libpcsclite-dev openssh-client openssh-server \
+            pkg-config libpcsclite-dev openssh-client openssh-server dbus-daemon \
             mesa-vulkan-drivers
 
       - name: Install Rust

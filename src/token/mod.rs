@@ -6,6 +6,7 @@
 pub mod card;
 pub mod encoding;
 pub mod piv;
+pub mod watch;
 
 use ssh_key::Signature;
 use ssh_key::public::KeyData;
