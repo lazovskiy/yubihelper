@@ -136,6 +136,8 @@ pub struct Texts {
     pub key_revoked: &'static str,
     pub session_mismatch: &'static str,
     pub host_unsigned: &'static str,
+    /// Before the hosts behind a jump host.
+    pub onward: &'static str,
     pub what: &'static str,
     /// `{ns}`.
     pub what_signature: &'static str,
@@ -161,7 +163,7 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 44] {
+    pub fn all(&self) -> [&'static str; 45] {
         [
             self.title_touch,
             self.title_pin,
@@ -192,6 +194,7 @@ impl Texts {
             self.key_revoked,
             self.session_mismatch,
             self.host_unsigned,
+            self.onward,
             self.what,
             self.what_signature,
             self.what_other,
@@ -241,6 +244,7 @@ static EN: Texts = Texts {
     key_revoked: "the key {fp} is revoked in known_hosts",
     session_mismatch: "the client announced a session other than the one it signs",
     host_unsigned: "the host is named by the client, the signature itself does not have it",
+    onward: "then on to: ",
     what: "What:  ",
     what_signature: "signature of data, namespace \"{ns}\"",
     what_other: "signature of arbitrary data, {len} bytes",
@@ -288,6 +292,7 @@ static RU: Texts = Texts {
     key_revoked: "ключ {fp} отозван в known_hosts",
     session_mismatch: "клиент заявил другую сессию, чем подписывает",
     host_unsigned: "хост назван клиентом, в самой подписи его нет",
+    onward: "дальше: ",
     what: "Что:  ",
     what_signature: "подпись данных, namespace «{ns}»",
     what_other: "подпись произвольных данных, {len} байт",
@@ -335,6 +340,7 @@ static FI: Texts = Texts {
     key_revoked: "avain {fp} on mitätöity known_hosts:ssa",
     session_mismatch: "asiakas ilmoitti eri istunnon kuin sen, jota se allekirjoittaa",
     host_unsigned: "palvelimen ilmoitti asiakas, itse allekirjoituksessa sitä ei ole",
+    onward: "sieltä edelleen: ",
     what: "Mitä:   ",
     what_signature: "tietojen allekirjoitus, namespace \"{ns}\"",
     what_other: "mielivaltaisten tietojen allekirjoitus, {len} tavua",

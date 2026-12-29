@@ -17,7 +17,8 @@ button. It cannot touch your key.
 - **You see who asks and where the login goes.** The dialog shows the program
   that asks, its parent programs, the user name and the server. The server
   name comes from the data that is signed and from your `known_hosts`. It
-  does not come from a command line, which any program can fake.
+  does not come from a command line, which any program can fake. For a jump
+  host, the dialog also says where the client goes on to.
 - **You can tell your `ssh` from another one.** `ssh` prints three emoji in
   your terminal. The dialog for that same `ssh` shows the same three.
 - **Agent forwarding works, and you do not have to trust the host in the

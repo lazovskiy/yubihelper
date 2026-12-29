@@ -38,6 +38,7 @@ use crate::pin::{self, Pin, PinEntry};
 use crate::platform;
 use crate::prompt::{self, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
+use crate::sshconfig::SshConfig;
 use crate::tags::{self, Marks};
 use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
 use crate::upstream::{Confirm, Link, Upstream};
@@ -97,6 +98,18 @@ pub struct Settings {
     pub lang: Lang,
 }
 
+/// The files of the user the agent reads on top of its own settings.
+#[derive(Clone, Debug, Default)]
+pub struct Files {
+    /// The directory with the user's certificates, `~/.ssh`. `None`: the
+    /// agent offers no certificates for the keys of the token.
+    pub certificates: Option<PathBuf>,
+    /// The `ssh_config` files, the user's first. Their hosts are tried
+    /// against the hashed names of `known_hosts`, and their aliases are
+    /// shown next to an address. Empty: none is read.
+    pub ssh_config: Vec<PathBuf>,
+}
+
 pub struct Agent {
     token: Arc<dyn Token>,
     settings: Settings,
@@ -115,9 +128,7 @@ pub struct Agent {
     /// The requests the other agent is working on, for its askpass to
     /// find the dialog of the one it is asked about.
     waiting: Arc<std::sync::Mutex<Waiting>>,
-    /// The directory with the user's certificates, `~/.ssh`. `None`: the
-    /// agent offers no certificates for the keys of the token.
-    certificates: Option<PathBuf>,
+    files: Files,
 }
 
 /// The agent's side of a signature in progress, on the token's thread.
@@ -194,7 +205,7 @@ impl Agent {
         settings: Settings,
         upstream: Upstream,
     ) -> Arc<Self> {
-        Self::build(token, settings, upstream, None)
+        Self::with_files(token, settings, upstream, Files::default())
     }
 
     /// An agent that, on top of [`Agent::with_upstream`], offers the user
@@ -205,14 +216,19 @@ impl Agent {
         upstream: Upstream,
         directory: PathBuf,
     ) -> Arc<Self> {
-        Self::build(token, settings, upstream, Some(directory))
+        let files = Files {
+            certificates: Some(directory),
+            ..Files::default()
+        };
+        Self::with_files(token, settings, upstream, files)
     }
 
-    fn build(
+    /// An agent that, on top of [`Agent::with_upstream`], reads `files`.
+    pub fn with_files(
         token: Arc<dyn Token>,
         settings: Settings,
         upstream: Upstream,
-        certificates: Option<PathBuf>,
+        files: Files,
     ) -> Arc<Self> {
         Arc::new(Self {
             token,
@@ -222,7 +238,7 @@ impl Agent {
             marks: Arc::default(),
             upstream,
             waiting: Arc::default(),
-            certificates,
+            files,
         })
     }
 
@@ -457,7 +473,7 @@ impl Agent {
     /// now. Read at every request: a certificate that was issued a moment
     /// ago is offered without anything being told to the agent.
     async fn current_certificates(&self) -> Vec<UserCertificate> {
-        let Some(directory) = self.certificates.clone() else {
+        let Some(directory) = self.files.certificates.clone() else {
             return Vec::new();
         };
         spawn_blocking(move || {
@@ -973,10 +989,30 @@ impl Agent {
             (None, None) => return Host::Unbound,
         };
 
-        let files = self.settings.known_hosts.clone();
-        let known = spawn_blocking(move || HostKeys::load(&files))
-            .await
-            .unwrap_or_else(|_| HostKeys::load(&[]));
+        let client = chain
+            .first()
+            .map(|client| ClientTarget::from_cmdline(&client.cmdline))
+            .unwrap_or_default();
+        let known_hosts = self.settings.known_hosts.clone();
+        // The file the client itself was pointed at comes first, as it
+        // does for `ssh`. A relative path is relative to a directory that
+        // is not known here.
+        let ssh_config: Vec<PathBuf> = client
+            .config
+            .iter()
+            .map(PathBuf::from)
+            .filter(|file| file.is_absolute())
+            .chain(self.files.ssh_config.iter().cloned())
+            .collect();
+        let (known, config) =
+            spawn_blocking(move || (HostKeys::load(&known_hosts), SshConfig::load(&ssh_config)))
+                .await
+                .unwrap_or_else(|_| (HostKeys::load(&[]), SshConfig::default()));
+        let names = Names {
+            known: &known,
+            config: &config,
+            client: &client,
+        };
         let fingerprint = |key: &KeyData| key.fingerprint(HashAlg::Sha256).to_string();
         // A revoked key is refused by `ssh` wherever else it is listed, be
         // it the key of the host or of the authority that vouches for it.
@@ -995,7 +1031,7 @@ impl Agent {
         }
 
         match &host_key.identity {
-            HostIdentity::Key(key) => self.named(&known, key, chain).await,
+            HostIdentity::Key(key) => self.named(&names, key).await,
             HostIdentity::Certificate(certificate) => {
                 let authority = fingerprint(&certificate.authority);
                 let principals = certificate
@@ -1010,7 +1046,7 @@ impl Agent {
                 }
                 // As `ssh` does with a certificate it cannot accept: the key
                 // in it is looked up like any other host key.
-                match self.named(&known, &certificate.public_key, chain).await {
+                match self.named(&names, &certificate.public_key).await {
                     Host::NotKnown { .. } => Host::BadCertificate { authority },
                     host => host,
                 }
@@ -1019,25 +1055,45 @@ impl Agent {
     }
 
     /// Names a host by its key, as `known_hosts` lists it.
-    async fn named(&self, known: &HostKeys, key: &KeyData, chain: &[Process]) -> Host {
+    ///
+    /// A hashed line only confirms a name it is given. The names to try
+    /// come from the command line of the client, then from the hosts of
+    /// `ssh_config`, then from `ssh -G`, which reads the configuration as
+    /// `ssh` itself does and costs a process.
+    async fn named(&self, names: &Names<'_>, key: &KeyData) -> Host {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let Names {
+            known,
+            config,
+            client,
+        } = names;
 
-        let target = chain
-            .first()
-            .map(|client| ClientTarget::from_cmdline(&client.cmdline))
-            .unwrap_or_default();
-        let mut candidates = target.candidates();
+        let mut candidates = client.candidates();
         let mut found = known.lookup(key, &candidates);
+        if found == HostMatch::KnownHashed {
+            candidates.extend(config.candidates().iter().cloned());
+            found = known.lookup(key, &candidates);
+        }
         if found == HostMatch::KnownHashed && self.settings.resolve_with_ssh {
-            candidates.extend(target.resolved_candidates().await);
+            candidates.extend(client.resolved_candidates().await);
             found = known.lookup(key, &candidates);
         }
         match found {
-            HostMatch::Named(names) => Host::Named { names, fingerprint },
+            HostMatch::Named(names) => Host::Named {
+                names: config.with_aliases(&names),
+                fingerprint,
+            },
             HostMatch::KnownHashed => Host::KnownHashed { fingerprint },
             HostMatch::Unknown => Host::NotKnown { fingerprint },
         }
     }
+}
+
+/// What a host key is named by.
+struct Names<'a> {
+    known: &'a HostKeys,
+    config: &'a SshConfig,
+    client: &'a ClientTarget,
 }
 
 impl Session {

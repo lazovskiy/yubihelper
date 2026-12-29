@@ -49,9 +49,55 @@ back.
 yubihelper has the host key of the server from the session. It looks that
 key up in `known_hosts` to find the name.
 
-- **`HashKnownHosts yes`.** The names in the file are hashed. yubihelper
-  checks the names from the command line and from `ssh -G` against the
-  hashes.
+- **`HashKnownHosts yes`.** The names in the file are hashed, and a hash
+  cannot be turned back into a name. yubihelper can only try names and see
+  which one gives the hash. It tries, in this order:
+
+  1. the hosts on the command line of the client, `ssh host -p 2222`
+     included;
+  2. every host your `ssh_config` has a `Host` line for, with its
+     `HostName`, `HostKeyAlias` and `Port`;
+  3. what `ssh -G` says about the hosts on the command line.
+
+  A name that fits no hash is never shown, so a wrong guess does no harm.
+  If nothing fits, the dialog says `<name hidden by a hash>`.
+- **The alias from your `ssh_config`.** `known_hosts` has the address the
+  connection goes to, not the name you type. When your `ssh_config` gives
+  that address a name, the dialog shows both:
+
+  ```
+  # ~/.ssh/config
+  Host prod-app
+      HostName 10.12.0.109
+      Port 2222
+  ```
+
+  ```
+  Where: root@prod-app ([10.12.0.109]:2222)
+  ```
+
+  The address is what the host key confirms. The alias is what your own
+  file calls it.
+- **Behind a jump host.** `ssh -J bastion db` logs in twice: first to
+  `bastion`, then through it to `db`. The dialog for `bastion` says where
+  the client goes from there:
+
+  ```
+  Who:   ssh -W [db]:22 bastion (pid 41210)
+         ← ssh -J bastion db (pid 41202)
+         ← bash (pid 40977)
+  Where: alice@bastion.example.com
+         host key SHA256:Zk3vQ0... is in known_hosts
+         then on to: db
+  ```
+
+  With two jump hosts, `ssh -J a,b db`, the dialog for `a` says
+  `then on to: b → db`, and the dialog for `b` says `then on to: db`. The
+  dialog for `db` itself has no such line.
+
+  This line is read from the command lines of the `ssh` processes, the same
+  ones the dialog shows under "Who". No signature confirms it. Trust it as
+  much as you trust the "Who" lines.
 - **A server with a host certificate.** The name comes from the principals
   of the certificate. The certificate must be valid, and its authority must
   be a `@cert-authority` line in `known_hosts`. Only the principals that the
@@ -172,7 +218,8 @@ Two more rules:
   program of yours can draw a window over it, or a window that looks like
   it. "Who" is what the operating system says about the asking process, and
   a process chooses its own command line. "Where" is as good as your
-  `known_hosts`.
+  `known_hosts`, and the alias next to an address is as good as your
+  `ssh_config`. The line "then on to" is the client's own word.
 - **The PIN is in the agent's memory** while it is remembered, and that
   memory can be swapped out. On Linux other processes of yours cannot read
   it. Root can.

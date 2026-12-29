@@ -12,6 +12,8 @@ use sha1::Sha1;
 use ssh_key::known_hosts::{HostPatterns, KnownHosts, Marker};
 use ssh_key::public::KeyData;
 
+use crate::peer::Process;
+
 /// How many command line words are tried as host names.
 const MAX_CANDIDATES: usize = 4;
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
@@ -163,7 +165,7 @@ fn covers(patterns: &HostPatterns, name: &str) -> bool {
     }
 }
 
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     // Where to resume when the text stops fitting: after the last `*`,
@@ -209,25 +211,36 @@ pub struct ClientTarget {
     pub ports: Vec<String>,
     /// Value of `-F`.
     pub config: Option<String>,
+    /// The destination as it is typed, without user and port.
+    pub destination: Option<String>,
+    /// The host of `-W`: where the server is asked to connect on to.
+    pub forward: Option<String>,
 }
 
 /// Options of ssh(1) that take an argument.
 const SSH_OPTIONS_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
 impl ClientTarget {
-    /// Reads an `ssh` command line the way ssh does: options first, then the
-    /// destination; whatever follows is the remote command and is ignored.
+    /// Reads an `ssh` command line the way ssh does: options, the
+    /// destination, then options once more, as in `ssh host -p 2222`. The
+    /// first word after the destination that is not an option starts the
+    /// remote command, which is ignored.
     pub fn from_cmdline(cmdline: &[String]) -> Self {
         let mut target = Self::default();
         let mut args = cmdline.iter().skip(1);
         while let Some(arg) = args.next() {
             let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
-                target.add_host(arg);
-                break;
+                if target.destination.is_some() {
+                    break;
+                }
+                target.set_destination(arg);
+                continue;
             };
             if flags == "-" {
-                if let Some(destination) = args.next() {
-                    target.add_host(destination);
+                if target.destination.is_none()
+                    && let Some(destination) = args.next()
+                {
+                    target.set_destination(destination);
                 }
                 break;
             }
@@ -257,7 +270,11 @@ impl ClientTarget {
             'p' if is_port(value) => self.ports.push(value.to_string()),
             'F' => self.config = Some(value.to_string()),
             'J' => value.split(',').for_each(|hop| self.add_host(hop)),
-            'W' => self.add_host(value),
+            'W' => {
+                let (host, _) = split_host_port(value);
+                self.forward = Some(host).filter(|host| !host.is_empty());
+                self.add_host(value);
+            }
             'o' => {
                 let (key, value) = value
                     .split_once(['=', ' '])
@@ -271,6 +288,12 @@ impl ClientTarget {
             }
             _ => {}
         }
+    }
+
+    fn set_destination(&mut self, word: &str) {
+        let (host, _) = split_host_port(word);
+        self.destination = Some(host).filter(|host| !host.is_empty());
+        self.add_host(word);
     }
 
     fn add_host(&mut self, word: &str) {
@@ -298,7 +321,9 @@ impl ClientTarget {
             if let Some(config) = &self.config {
                 command.args(["-F", config]);
             }
-            if let Some(port) = self.ports.first() {
+            // Several ports belong to several hosts, and which one is whose
+            // is not known here.
+            if let [port] = self.ports.as_slice() {
                 command.args(["-p", port]);
             }
             let run = command
@@ -332,7 +357,41 @@ impl ClientTarget {
     }
 }
 
-fn with_ports(hosts: &[String], ports: &[String]) -> Vec<String> {
+/// Where the client goes on to from the server it logs in to: the hosts
+/// behind a jump host, the nearest first.
+///
+/// `ssh -J a,b target` runs an `ssh -W` of its own for every hop, each
+/// started by the one that needs its connection. The request for `a` comes
+/// from `ssh -W [b]:22 a`, whose parent is `ssh -J a -W [target]:22 b`,
+/// whose parent is what the user typed. The path is read off these command
+/// lines: nothing signed confirms it, it is as good as the name of the
+/// process that asks.
+///
+/// The last host is given the name the user typed when `-W` has another,
+/// as it does for an alias of `ssh_config`: `db (10.0.0.5)`.
+pub fn onward(chain: &[Process]) -> Vec<String> {
+    let mut path = Vec::new();
+    let clients = chain
+        .iter()
+        .take_while(|process| process.name == "ssh")
+        .map(|process| ClientTarget::from_cmdline(&process.cmdline));
+    for client in clients {
+        match client.forward {
+            Some(next) => path.push(next),
+            None => {
+                if let (Some(last), Some(typed)) = (path.last_mut(), client.destination)
+                    && !typed.eq_ignore_ascii_case(last)
+                {
+                    *last = format!("{typed} ({last})");
+                }
+                break;
+            }
+        }
+    }
+    path
+}
+
+pub(crate) fn with_ports(hosts: &[String], ports: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for host in hosts {
         out.push(host.clone());
@@ -579,6 +638,154 @@ mod tests {
         assert_eq!(
             target("ssh -J admin@jump1:2201,jump2 -o HostKeyAlias=db-alias db").hosts,
             names(&["jump1", "jump2", "db-alias", "db"])
+        );
+    }
+
+    #[test]
+    fn options_may_follow_the_destination() {
+        let after = target("ssh db.example.com -p 2222");
+        assert_eq!(
+            after.candidates(),
+            names(&["[db.example.com]:2222", "db.example.com"])
+        );
+        assert_eq!(after.destination.as_deref(), Some("db.example.com"));
+
+        let forward = target("ssh -l admin bastion -W 10.0.0.5:22");
+        assert_eq!(forward.hosts, names(&["bastion", "10.0.0.5"]));
+        assert_eq!(forward.forward.as_deref(), Some("10.0.0.5"));
+        assert_eq!(forward.destination.as_deref(), Some("bastion"));
+    }
+
+    #[test]
+    fn the_remote_command_has_no_options_of_ssh() {
+        // The first word that is no option ends the options for good.
+        let command = target("ssh db -v tar -W elsewhere:22 -p 2222");
+        assert_eq!(command.hosts, names(&["db"]));
+        assert!(command.ports.is_empty());
+        assert_eq!(command.forward, None);
+
+        let dashes = target("ssh db -- -W elsewhere:22");
+        assert_eq!(dashes.hosts, names(&["db"]));
+        assert_eq!(dashes.forward, None);
+    }
+
+    fn chain(cmdlines: &[&str]) -> Vec<Process> {
+        cmdlines
+            .iter()
+            .enumerate()
+            .map(|(i, cmdline)| Process {
+                pid: 100 - i as u32,
+                name: cmdline.split(' ').next().unwrap().to_string(),
+                cmdline: cmdline.split(' ').map(str::to_string).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nothing_follows_a_login_that_is_no_jump() {
+        assert!(onward(&[]).is_empty());
+        assert!(onward(&chain(&["ssh db", "bash"])).is_empty());
+        assert!(onward(&chain(&["ssh -J jump db", "bash"])).is_empty());
+    }
+
+    #[test]
+    fn the_host_behind_a_jump_host_is_named() {
+        // What `ssh -J jump db` starts for the jump host.
+        assert_eq!(
+            onward(&chain(&["ssh -W [db]:22 jump", "ssh -J jump db", "bash"])),
+            names(&["db"])
+        );
+        // `ProxyCommand ssh -W %h:%p bastion` of ssh_config.
+        assert_eq!(
+            onward(&chain(&[
+                "ssh -W db.example.com:2222 bastion",
+                "ssh db.example.com",
+                "bash"
+            ])),
+            names(&["db.example.com"])
+        );
+    }
+
+    #[test]
+    fn every_hop_of_a_longer_path_is_named_in_order() {
+        // `ssh -J a,b target`, as ssh starts it.
+        let typed = "ssh -J a,b target";
+        let for_b = "ssh -J a -W [target]:22 b";
+        let for_a = "ssh -W [b]:22 a";
+        assert_eq!(
+            onward(&chain(&[for_a, for_b, typed, "bash"])),
+            names(&["b", "target"])
+        );
+        assert_eq!(onward(&chain(&[for_b, typed, "bash"])), names(&["target"]));
+        assert!(onward(&chain(&[typed, "bash"])).is_empty());
+    }
+
+    #[test]
+    fn the_last_host_has_the_name_the_user_typed() {
+        // ssh puts the `HostName` of the alias into `-W`.
+        assert_eq!(
+            onward(&chain(&[
+                "ssh -W [10.0.0.5]:22 jump",
+                "ssh -J jump prod-app",
+                "bash"
+            ])),
+            names(&["prod-app (10.0.0.5)"])
+        );
+        assert_eq!(
+            onward(&chain(&[
+                "ssh -W [DB.example.com]:22 jump",
+                "ssh -J jump root@db.example.com"
+            ])),
+            names(&["DB.example.com"])
+        );
+    }
+
+    #[test]
+    fn only_ssh_and_its_direct_parents_tell_the_path() {
+        // Not ssh: its `-W` means something else.
+        assert!(onward(&chain(&["tar -W [db]:22 jump", "bash"])).is_empty());
+        // The `ssh` further up did not start this one.
+        assert_eq!(
+            onward(&chain(&[
+                "ssh -W [10.0.0.5]:22 jump",
+                "bash",
+                "ssh elsewhere",
+                "bash"
+            ])),
+            names(&["10.0.0.5"])
+        );
+    }
+
+    #[test]
+    fn hashed_name_is_found_among_the_hosts_of_ssh_config() {
+        use crate::sshconfig::SshConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        std::fs::write(
+            &file,
+            "Host prod-app\n  HostName 10.12.0.109\n  Port 2222\n",
+        )
+        .unwrap();
+        let config = SshConfig::load(&[file]);
+        let known = host_keys(&format!(
+            "{} {KEY_A}\n{} {KEY_B}\n",
+            hashed("[10.12.0.109]:2222", b"salt-salt-salt-salt!"),
+            hashed("unlisted.example.com", b"salt-salt-salt-salt!"),
+        ));
+
+        // A client that names no host on its command line.
+        assert_eq!(known.lookup(&key(KEY_A), &[]), HostMatch::KnownHashed);
+        let found = known.lookup(&key(KEY_A), config.candidates());
+        assert_eq!(found, HostMatch::Named(names(&["[10.12.0.109]:2222"])));
+        assert_eq!(
+            config.with_aliases(&names(&["[10.12.0.109]:2222"])),
+            names(&["prod-app ([10.12.0.109]:2222)"])
+        );
+        // A host the configuration does not have stays hidden.
+        assert_eq!(
+            known.lookup(&key(KEY_B), config.candidates()),
+            HostMatch::KnownHashed
         );
     }
 }
