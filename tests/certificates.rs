@@ -511,3 +511,218 @@ async fn signature_asked_for_with_the_certificate_is_made_with_the_key() {
         .stdin(std::fs::File::open(harness.path("letter")).unwrap());
     run(&mut check).await.expect("the signature is good");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialog_says_how_long_the_certificate_is_good_for() {
+    let harness = Harness::start().await;
+    let user = current_user();
+    harness
+        .certify("dot-ssh/key.pub", &["-n", &user, "-V", "-5m:+125m"])
+        .await;
+    let options = "  IdentityFile none\n  CertificateFile none\n";
+    let Some(server) = Server::start(&harness, options).await else {
+        return;
+    };
+
+    server.login(&harness).await.expect("login succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "{dialogs:?}");
+    // Two hours and five minutes, less the moments the test took.
+    let expected = format!("Issued for: {user}\n       Valid for: 2 h ");
+    assert!(dialogs[0].contains(&expected), "{}", dialogs[0]);
+}
+
+/// A certificate that has no end has nothing to say about its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_without_an_end_has_no_line_about_it() {
+    let harness = Harness::start().await;
+    let user = current_user();
+    harness.certify("dot-ssh/key.pub", &["-n", &user]).await;
+    let options = "  IdentityFile none\n  CertificateFile none\n";
+    let Some(server) = Server::start(&harness, options).await else {
+        return;
+    };
+
+    server.login(&harness).await.expect("login succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "{dialogs:?}");
+    assert!(!dialogs[0].contains("Valid for"), "{}", dialogs[0]);
+    assert!(!dialogs[0].contains("WARNING"), "{}", dialogs[0]);
+}
+
+/// `ssh` only says that the login was refused. Why, the agent tells: once.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_is_told_once_of_a_certificate_that_went_out_of_date() {
+    let harness = Harness::start().await;
+    harness
+        .certify("dot-ssh/key.pub", &["-n", "alice", "-V", "-3h:-2h"])
+        .await;
+
+    assert_eq!(harness.listed().await, [harness.key_line()]);
+    eventually("the window is shown", || !harness.dialogs().is_empty()).await;
+    assert_eq!(harness.listed().await, [harness.key_line()]);
+
+    // The user closes the window. The next `ssh` does not bring it back.
+    let window: u32 = std::fs::read_dir(harness.dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .find_map(|name| name.strip_prefix("shown.")?.parse().ok())
+        .expect("the stand-in dialog left its process id");
+    run(Command::new("kill").arg(window.to_string()))
+        .await
+        .expect("closing the window");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.listed().await, [harness.key_line()]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "{dialogs:?}");
+    let text = &dialogs[0];
+    assert!(
+        text.starts_with("A certificate for a key of the YubiKey is out of date."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\nCertificate: {KEY_ID}\nIssued for: alice\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nWARNING: the certificate expired 2 h"),
+        "{text}"
+    );
+    let file = harness.path("dot-ssh/key-cert.pub");
+    assert!(
+        text.contains(&format!("\nFile: {}\n", file.display())),
+        "{text}"
+    );
+    // Nothing was asked of the key.
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+}
+
+/// A stale certificate for somebody else's key is none of the user's
+/// business with this agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_certificate_of_a_key_that_is_not_on_the_token_is_passed_over_in_silence() {
+    let harness = Harness::start().await;
+    keygen(&["-t", "ed25519"], &harness.path("dot-ssh/other")).await;
+    harness
+        .certify("dot-ssh/other.pub", &["-n", "alice", "-V", "-3h:-2h"])
+        .await;
+    // One for the key of the token that is good: nothing to tell of either.
+    harness
+        .certify("dot-ssh/key.pub", &["-n", "alice", "-V", "+1h"])
+        .await;
+
+    let listed = harness.listed().await;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(harness.dialogs().is_empty(), "{:?}", harness.dialogs());
+}
+
+fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Asks the agent to sign a login that presents the certificate in
+/// `file`, the way a client does that asks no server first. Returns the
+/// type of the answer: 14 is a signature, 5 a refusal.
+async fn sign_login_with(harness: &Harness, file: &str) -> u8 {
+    use ssh_agent_lib::ssh_encoding::base64::{Base64, Encoding};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let text = harness.certificate(file);
+    let (algorithm, encoded) = text.split_once(' ').unwrap();
+    let certificate = Base64::decode_vec(encoded).unwrap();
+
+    // The data of a public key login, RFC 4252.
+    let mut data = Vec::new();
+    put_string(&mut data, b"a session id of the test");
+    data.push(50);
+    put_string(&mut data, b"alice");
+    put_string(&mut data, b"ssh-connection");
+    put_string(&mut data, b"publickey");
+    data.push(1);
+    put_string(&mut data, algorithm.as_bytes());
+    put_string(&mut data, &certificate);
+
+    let mut message = vec![13];
+    put_string(&mut message, &certificate);
+    put_string(&mut message, &data);
+    message.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut stream = tokio::net::UnixStream::connect(&harness.socket)
+        .await
+        .unwrap();
+    stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&message).await.unwrap();
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length).await.unwrap();
+    let mut answer = vec![0u8; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut answer).await.unwrap();
+    answer[0]
+}
+
+/// The agent looks elsewhere for certificates here: the client brings its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_with_a_certificate_out_of_date_is_refused_before_the_key_is_asked() {
+    let harness = Harness::start_looking_in("no-such-directory").await;
+    harness
+        .certify("dot-ssh/key.pub", &["-n", "alice", "-V", "-3h:-2h"])
+        .await;
+
+    assert_eq!(sign_login_with(&harness, "dot-ssh/key-cert.pub").await, 5);
+
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    eventually("the window is shown", || !harness.dialogs().is_empty()).await;
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "{dialogs:?}");
+    let text = &dialogs[0];
+    assert!(
+        text.starts_with("The request was refused. The key was not used.\n"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("Certificate: {KEY_ID}\n")), "{text}");
+    assert!(
+        text.contains("WARNING: the certificate expired 2 h"),
+        "{text}"
+    );
+    assert!(!text.contains("Touch the key"), "{text}");
+}
+
+/// The same request with a certificate that is good goes to the key: what
+/// the test above shows is the period at work, not a request the agent
+/// refuses for another reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_login_with_a_good_certificate_is_signed() {
+    let harness = Harness::start_looking_in("no-such-directory").await;
+    harness
+        .certify("dot-ssh/key.pub", &["-n", "alice", "-V", "+1h"])
+        .await;
+
+    assert_eq!(sign_login_with(&harness, "dot-ssh/key-cert.pub").await, 14);
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_not_valid_yet_is_refused_and_said_to_be_early() {
+    let harness = Harness::start_looking_in("no-such-directory").await;
+    harness
+        .certify("dot-ssh/key.pub", &["-n", "alice", "-V", "+90m:+3h"])
+        .await;
+
+    assert_eq!(sign_login_with(&harness, "dot-ssh/key-cert.pub").await, 5);
+
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    eventually("the window is shown", || !harness.dialogs().is_empty()).await;
+    let text = &harness.dialogs()[0];
+    assert!(
+        text.contains("WARNING: the certificate is not valid yet, it starts in 1 h "),
+        "{text}"
+    );
+}

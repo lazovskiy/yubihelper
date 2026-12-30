@@ -7,11 +7,12 @@
 //! What is asked about a key that is not on the token goes to the other
 //! agent, see `upstream`.
 
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -129,7 +130,16 @@ pub struct Agent {
     /// find the dialog of the one it is asked about.
     waiting: Arc<std::sync::Mutex<Waiting>>,
     files: Files,
+    /// A window that tells of something, see [`Agent::tell`], is on screen.
+    telling: Arc<AtomicBool>,
+    /// The certificates the user was told are out of date. A renewed file
+    /// holds another certificate.
+    stale_told: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
 }
+
+/// How long a window that only tells of something stays when nobody
+/// closes it.
+const TELLING_TIME: Duration = Duration::from_secs(5 * 60);
 
 /// The agent's side of a signature in progress, on the token's thread.
 struct Attending {
@@ -239,6 +249,8 @@ impl Agent {
             upstream,
             waiting: Arc::default(),
             files,
+            telling: Arc::default(),
+            stale_told: Arc::default(),
         })
     }
 
@@ -438,9 +450,10 @@ impl Agent {
                 return failure();
             }
         };
+        let own_keys: Vec<KeyData> = own.iter().map(|key| key.key.clone()).collect();
         let certificates = match own.is_empty() {
             true => Vec::new(),
-            false => self.current_certificates().await,
+            false => self.current_certificates(own_keys).await,
         };
         // As in `ssh-agent` after `ssh-add`: a key, then its certificates.
         let mut keys = Vec::new();
@@ -472,17 +485,90 @@ impl Agent {
     /// The user certificates of the directory that a server would accept
     /// now. Read at every request: a certificate that was issued a moment
     /// ago is offered without anything being told to the agent.
-    async fn current_certificates(&self) -> Vec<UserCertificate> {
+    ///
+    /// One that is out of date is left out, and `ssh` then says no more
+    /// than that the login was refused. The user is told why, once for
+    /// each such certificate of a key in `own`.
+    async fn current_certificates(&self, own: Vec<KeyData>) -> Vec<UserCertificate> {
         let Some(directory) = self.files.certificates.clone() else {
             return Vec::new();
         };
-        spawn_blocking(move || {
-            let mut found = usercert::in_directory(&directory);
-            found.retain(UserCertificate::is_current);
-            found
-        })
-        .await
-        .unwrap_or_default()
+        let found = spawn_blocking(move || usercert::in_directory(&directory))
+            .await
+            .unwrap_or_default();
+        let mut current = Vec::new();
+        for (file, certificate) in found {
+            if certificate.is_current() {
+                current.push(certificate);
+            } else if own.contains(&certificate.public_key) {
+                self.tell_of_stale(&file, &certificate);
+            }
+        }
+        current
+    }
+
+    /// Tells the user that the certificate in `file` is out of date,
+    /// unless they were told of this very certificate before.
+    fn tell_of_stale(&self, file: &Path, certificate: &UserCertificate) {
+        if locked(&self.stale_told).contains(&certificate.blob) {
+            return;
+        }
+        log::warn!(
+            "the certificate \"{}\" in {} is out of date and is not offered",
+            certificate.key_id,
+            file.display()
+        );
+        let text = prompt::render_stale(self.settings.lang, &described(certificate), file);
+        // Said once, if it could be said at all: with another window in
+        // the way the next listing of the keys tries again.
+        if self.settings.dialog.is_none() || self.tell(&text) {
+            locked(&self.stale_told).insert(certificate.blob.clone());
+        }
+    }
+
+    /// Shows a window that asks for nothing and waits for nobody: it
+    /// stays until the user closes it. One at a time, so that a client
+    /// that tries again and again does not fill the screen. Tells whether
+    /// the window was shown.
+    fn tell(&self, text: &prompt::Text) -> bool {
+        let Some(dialog) = &self.settings.dialog else {
+            return false;
+        };
+        if self.telling.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let telling = self.telling.clone();
+        match dialog.spawn(text) {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    // Dropping the child closes the window.
+                    let _ = tokio::time::timeout(TELLING_TIME, child.wait()).await;
+                    telling.store(false, Ordering::SeqCst);
+                });
+                true
+            }
+            Err(e) => {
+                log::warn!("cannot show the window: {e}");
+                telling.store(false, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    /// Refuses a login whose certificate is out of date by the clock of
+    /// this machine, and tells the user. A server that keeps the same
+    /// time would refuse it after the touch; `sshd` refuses it before it
+    /// lets the client ask for a signature at all.
+    fn refuse_stale_certificate(&self, details: &Details) -> Result<(), Refusal> {
+        let stale = details
+            .certificate
+            .as_ref()
+            .is_some_and(|certificate| certificate.validity.is_out_of_date());
+        if !stale {
+            return Ok(());
+        }
+        self.tell(&prompt::render_refused(details));
+        Err(Refusal::Policy("the certificate is out of date"))
     }
 
     /// Asks the other agent for its keys and keeps them with the session.
@@ -713,6 +799,7 @@ impl Agent {
         if let Some(reason) = self.refused(&details.target) {
             return Err(Refusal::Policy(reason));
         }
+        self.refuse_stale_certificate(&details)?;
 
         // The other agent may ask about the key through the askpass of
         // this program: the dialog of the request is there for it to take.
@@ -827,6 +914,7 @@ impl Agent {
         if let Some(reason) = self.refused(&details.target) {
             return Err(Refusal::Policy(reason));
         }
+        self.refuse_stale_certificate(&details)?;
 
         let reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
@@ -1123,11 +1211,16 @@ fn encode(response: Response) -> Vec<u8> {
 /// What the dialog says of the certificate a login presents, see
 /// [`usercert::presented`].
 fn presented_certificate(data: &[u8], signer: &[u8]) -> Option<prompt::Certificate> {
-    let certificate = usercert::presented(data, signer)?;
-    Some(prompt::Certificate {
-        key_id: certificate.key_id,
-        principals: certificate.principals,
-    })
+    usercert::presented(data, signer).map(|certificate| described(&certificate))
+}
+
+/// What the dialog says of a certificate, as of now.
+fn described(certificate: &UserCertificate) -> prompt::Certificate {
+    prompt::Certificate {
+        key_id: certificate.key_id.clone(),
+        principals: certificate.principals.clone(),
+        validity: certificate.validity(),
+    }
 }
 
 /// A public key as agents exchange it.

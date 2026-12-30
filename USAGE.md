@@ -614,7 +614,7 @@ role above are examples.
 | Question | Answer |
 |---|---|
 | Which files are read? | Every `~/.ssh/*-cert.pub`. The rest of the name does not matter. |
-| Which certificates are offered? | User certificates that are issued for a key on the YubiKey and are valid now. An expired one is left out. |
+| Which certificates are offered? | User certificates that are issued for a key on the YubiKey and are valid now. An expired one is left out, and yubihelper tells you so, see below. |
 | When is a new file noticed? | At once. yubihelper reads the directory each time a client asks for the keys, so you do not restart anything after Vault issues a new certificate. |
 | Who signs? | The YubiKey, with the PIN and the touch, as for a login without a certificate. |
 | Does it work on a host I forward the agent to? | Yes. The certificate comes from the agent, so that host needs no file. |
@@ -625,10 +625,70 @@ The dialog names the certificate of a login under the key:
 Key:   YubiKey #12345678 PIV 9a (SHA256:Zk3vQ0...)
        Certificate: vault-alice-1f3a
        Issued for: alice, root
+       Valid for: 2 h 5 min
 ```
 
-The two lines are there also when `ssh` takes the certificate from a file that you
+The lines are there also when `ssh` takes the certificate from a file that you
 named with `CertificateFile`.
+
+### How long the certificate is good for
+
+The third line counts down by the clock of your machine. The server goes by
+its own clock.
+
+| The certificate | The dialog says |
+|---|---|
+| has more than ten minutes left | `Valid for: 2 h 5 min` |
+| has less than ten minutes left | `WARNING: the certificate expires in 9 min`. This login still goes through. Renew the certificate before the next one. |
+| has no end | Nothing: there is no third line. |
+
+### When the certificate has expired
+
+A server refuses an expired certificate, and `ssh` only says
+`Permission denied (publickey)`. yubihelper tells you the reason.
+
+**The file in `~/.ssh` has expired.** yubihelper stops offering the
+certificate. The next time a client asks for the keys, a window appears:
+
+```
+A certificate for a key of the YubiKey is out of date. It is not offered to servers.
+
+Certificate: vault-alice-1f3a
+Issued for: alice, root
+WARNING: the certificate expired 2 h 5 min ago
+File: /home/alice/.ssh/id_ecdsa_yk1-cert.pub
+```
+
+It appears once for each certificate. Close it and get a new certificate.
+The new file is another certificate: if that one expires too, you are told
+again. The same line goes to [the log](#the-log).
+
+**A client asks for a signature with an expired certificate.** This is
+rare: `sshd` refuses such a certificate before the client gets to ask. If it
+happens, yubihelper refuses the request. The key does not blink and the PIN
+is not asked for. A window says what was refused and why:
+
+```
+The request was refused. The key was not used.
+
+Who:   ssh db (pid 41202)
+       ← bash (pid 40977)
+Where: alice@db.example.com
+Key:   YubiKey #12345678 PIV 9a (SHA256:Zk3vQ0...)
+       Certificate: vault-alice-1f3a
+       Issued for: alice, root
+       WARNING: the certificate expired 2 h 5 min ago
+```
+
+A certificate that is not valid yet is treated the same way. The window says
+`the certificate is not valid yet, it starts in 3 min`.
+
+Both windows only tell you something. There is nothing to approve in them,
+and nothing happens when you close them. They use the touch dialog, so the
+button reads "Cancel". Only one such window is open at a time.
+
+If you see these windows for a certificate that should be good, check the
+clock of your machine.
 
 If a server refuses the certificate, look at what is in it:
 

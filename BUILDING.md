@@ -78,7 +78,7 @@ machine.
 | `tests/cli.rs` | Starts the real binary the way `ssh-agent` is started: in the background, through `eval` in a shell, with `-k`, and around a command. |
 | `tests/upstream.rs` | Puts the agent in front of a real `ssh-agent` that holds software keys. |
 | `tests/askpass.rs` | Has that `ssh-agent` ask about a key added with `ssh-add -c`, through a script that hands the question to the test. It also starts the real binary as `yubihelper-askpass`: with no display, and with a stand-in for the session manager that names one. |
-| `tests/certificates.rs` | Has `ssh-keygen` issue certificates for the key of a software token. It checks which of them the agent offers, and logs in to a throwaway `sshd` that trusts the authority and no key. |
+| `tests/certificates.rs` | Has `ssh-keygen` issue certificates for the key of a software token. It checks which of them the agent offers, and logs in to a throwaway `sshd` that trusts the authority and no key. It also sends the agent a login with a certificate that is out of date, the way a client does that asks no server first, and checks what the user is told. |
 | `tests/session.rs` | Starts a `dbus-daemon` of its own and takes the name of logind on it. It checks which signals of logind make the agent forget the PIN. Linux only. |
 | `tests/install.rs` | Starts the real binary as `yubihelper install` in a home directory of its own, with a stand-in for `systemctl` that keeps which units are turned on. |
 | `src/sshconfig.rs` | Reads `ssh_config` files written for the test. One test asks the real `ssh -G` about the same file and checks that both give a host the same name. |
