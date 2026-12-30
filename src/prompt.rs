@@ -1,5 +1,6 @@
 //! The touch dialog: what it says and how it is shown.
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -39,6 +40,95 @@ pub struct Certificate {
     pub key_id: String,
     /// The user names the certificate lets its holder log in as.
     pub principals: Vec<String>,
+    pub validity: Validity,
+}
+
+/// Where the clock of this machine stands in the period a certificate is
+/// good for. A server goes by its own clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validity {
+    /// The certificate has no end.
+    Unlimited,
+    /// Good for this long yet.
+    Left(Duration),
+    /// Ended this long ago.
+    Expired(Duration),
+    /// Starts in this long.
+    NotYet(Duration),
+}
+
+impl Validity {
+    /// A server that keeps the same time refuses the certificate.
+    pub fn is_out_of_date(self) -> bool {
+        matches!(self, Self::Expired(_) | Self::NotYet(_))
+    }
+}
+
+/// A certificate with less than this left is about to stop working: the
+/// login it is used for goes through, the next one may not.
+const EXPIRING: Duration = Duration::from_secs(10 * 60);
+
+/// A span of time in its two largest units, rounded down: `2 h 5 min`.
+fn span(lang: Lang, span: Duration) -> String {
+    let texts = lang.texts();
+    let secs = span.as_secs();
+    let (days, hours, minutes) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    let part = |count: u64, unit: &str| format!("{count} {unit}");
+    match (days, hours, minutes) {
+        (0, 0, 0) => part(secs, texts.unit_second),
+        (0, 0, _) => part(minutes, texts.unit_minute),
+        (0, _, 0) => part(hours, texts.unit_hour),
+        (0, _, _) => format!(
+            "{} {}",
+            part(hours, texts.unit_hour),
+            part(minutes, texts.unit_minute)
+        ),
+        (_, 0, _) => part(days, texts.unit_day),
+        _ => format!(
+            "{} {}",
+            part(days, texts.unit_day),
+            part(hours, texts.unit_hour)
+        ),
+    }
+}
+
+/// The lines of a certificate: its name, who it is for and how long it is
+/// good for. One without an end has no line about that.
+fn certificate_lines(lang: Lang, certificate: &Certificate, indent: &str) -> Vec<String> {
+    let texts = lang.texts();
+    let principals = match certificate.principals.is_empty() {
+        true => texts.certificate_no_principals.to_string(),
+        false => untrusted(&certificate.principals.join(", "), MAX_COMMAND_LEN),
+    };
+    let key_id = untrusted(&certificate.key_id, MAX_NAME_LEN);
+    let warning = |text: String| format!("{indent}{}: {text}", texts.warning);
+    let mut lines = vec![
+        format!("{indent}{}", fill(texts.certificate, &[("id", &key_id)])),
+        format!(
+            "{indent}{}",
+            fill(texts.certificate_for, &[("principals", &principals)])
+        ),
+    ];
+    lines.extend(match certificate.validity {
+        Validity::Unlimited => None,
+        Validity::Left(left) if left < EXPIRING => Some(warning(fill(
+            texts.certificate_expiring,
+            &[("left", &span(lang, left))],
+        ))),
+        Validity::Left(left) => Some(format!(
+            "{indent}{}",
+            fill(texts.certificate_left, &[("left", &span(lang, left))])
+        )),
+        Validity::Expired(ago) => Some(warning(fill(
+            texts.certificate_expired,
+            &[("ago", &span(lang, ago))],
+        ))),
+        Validity::NotYet(left) => Some(warning(fill(
+            texts.certificate_not_yet,
+            &[("left", &span(lang, left))],
+        ))),
+    });
+    lines
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +273,32 @@ pub fn render(details: &Details) -> Text {
     ];
     lines.extend(facts(details));
     Text::new(texts.title_touch, lines, details)
+}
+
+/// The text of the window that says a request was refused before the key
+/// was asked for anything: the facts of the request, with what is wrong
+/// among them as a warning.
+pub fn render_refused(details: &Details) -> Text {
+    let texts = details.lang.texts();
+    let mut lines = vec![texts.refused_heading.to_string(), String::new()];
+    lines.extend(facts(details));
+    Text::new(texts.title_refused, lines, details)
+}
+
+/// The text of the window that says a certificate in a file of the user
+/// is out of date and is left out of what the agent offers.
+pub fn render_stale(lang: Lang, certificate: &Certificate, file: &Path) -> Text {
+    let texts = lang.texts();
+    let file = untrusted(&file.display().to_string(), MAX_COMMAND_LEN);
+    let mut lines = vec![texts.stale_heading.to_string(), String::new()];
+    lines.extend(certificate_lines(lang, certificate, ""));
+    lines.push(fill(texts.certificate_file, &[("file", &file)]));
+    Text {
+        title: texts.title_stale.to_string(),
+        body: lines.join("\n"),
+        mark: None,
+        lang,
+    }
 }
 
 /// The text of the dialog that asks for the PIN: what the device wants,
@@ -483,19 +599,7 @@ fn facts(details: &Details) -> Vec<String> {
         details.key_fingerprint
     ));
     if let Some(certificate) = &details.certificate {
-        let principals = match certificate.principals.is_empty() {
-            true => texts.certificate_no_principals.to_string(),
-            false => untrusted(&certificate.principals.join(", "), MAX_COMMAND_LEN),
-        };
-        let key_id = untrusted(&certificate.key_id, MAX_NAME_LEN);
-        lines.push(format!(
-            "{indent}{}",
-            fill(texts.certificate, &[("id", &key_id)])
-        ));
-        lines.push(format!(
-            "{indent}{}",
-            fill(texts.certificate_for, &[("principals", &principals)])
-        ));
+        lines.extend(certificate_lines(details.lang, certificate, &indent));
     }
     lines
 }
@@ -1293,6 +1397,7 @@ mod tests {
             certificate: Some(Certificate {
                 key_id: key_id.into(),
                 principals: principals.iter().map(|name| name.to_string()).collect(),
+                validity: Validity::Unlimited,
             }),
             ..details(Target::Login {
                 user: "root".into(),
@@ -1481,5 +1586,170 @@ mod tests {
         // One line, bounded like every name that comes from the client.
         assert!(line.chars().count() < 100, "{line}");
         assert_eq!(body.lines().filter(|l| l.starts_with("Where: ")).count(), 1);
+    }
+
+    fn valid(lang: Lang, validity: Validity) -> Details {
+        let mut details = certified(lang, "vault-token-1", &["alice"]);
+        details.certificate.as_mut().unwrap().validity = validity;
+        details
+    }
+
+    fn mins(minutes: u64) -> Duration {
+        Duration::from_secs(minutes * 60)
+    }
+
+    #[test]
+    fn span_is_written_in_its_two_largest_units() {
+        let secs = Duration::from_secs;
+        assert_eq!(span(Lang::En, secs(0)), "0 s");
+        assert_eq!(span(Lang::En, secs(59)), "59 s");
+        assert_eq!(span(Lang::En, secs(60)), "1 min");
+        assert_eq!(span(Lang::En, secs(3599)), "59 min");
+        assert_eq!(span(Lang::En, secs(3600)), "1 h");
+        assert_eq!(span(Lang::En, mins(125)), "2 h 5 min");
+        assert_eq!(span(Lang::En, mins(24 * 60)), "1 d");
+        // Minutes do not matter next to days.
+        assert_eq!(span(Lang::En, mins(24 * 60 + 59)), "1 d");
+        assert_eq!(span(Lang::En, mins(50 * 60 + 30)), "2 d 2 h");
+        assert_eq!(span(Lang::Ru, mins(125)), "2 ч 5 мин");
+        assert_eq!(span(Lang::Ru, mins(50 * 60)), "2 д 2 ч");
+        assert_eq!(span(Lang::Fi, mins(50 * 60)), "2 pv 2 t");
+    }
+
+    #[test]
+    fn certificate_says_how_long_it_is_good_for() {
+        let text = render(&valid(Lang::En, Validity::Left(mins(125))));
+        assert!(
+            text.body.ends_with(
+                "       Certificate: vault-token-1\n\
+                 \x20      Issued for: alice\n\
+                 \x20      Valid for: 2 h 5 min"
+            ),
+            "{}",
+            text.body
+        );
+        let russian = render(&valid(Lang::Ru, Validity::Left(mins(125))));
+        assert!(
+            russian.body.ends_with("\n      Действует ещё: 2 ч 5 мин"),
+            "{}",
+            russian.body
+        );
+        let finnish = render(&valid(Lang::Fi, Validity::Left(mins(125))));
+        assert!(
+            finnish
+                .body
+                .ends_with("\n        Voimassa vielä: 2 t 5 min"),
+            "{}",
+            finnish.body
+        );
+    }
+
+    #[test]
+    fn certificate_about_to_expire_is_a_warning() {
+        let soon = render(&valid(Lang::En, Validity::Left(mins(9))));
+        assert!(
+            soon.body
+                .ends_with("\n       WARNING: the certificate expires in 9 min"),
+            "{}",
+            soon.body
+        );
+        // Ten minutes are enough not to worry.
+        let later = render(&valid(Lang::En, Validity::Left(mins(10))));
+        assert!(
+            later.body.ends_with("\n       Valid for: 10 min"),
+            "{}",
+            later.body
+        );
+        assert!(!later.body.contains("WARNING"), "{}", later.body);
+    }
+
+    #[test]
+    fn certificate_out_of_its_period_is_a_warning_in_every_language() {
+        let expired = |lang| render(&valid(lang, Validity::Expired(mins(125)))).body;
+        assert!(
+            expired(Lang::En).ends_with("\n       WARNING: the certificate expired 2 h 5 min ago")
+        );
+        assert!(expired(Lang::Ru).ends_with("\n      ВНИМАНИЕ: сертификат истёк 2 ч 5 мин назад"));
+        assert!(
+            expired(Lang::Fi).ends_with("\n        VAROITUS: varmenne vanheni 2 t 5 min sitten")
+        );
+        let early = render(&valid(Lang::En, Validity::NotYet(mins(3)))).body;
+        assert!(
+            early.ends_with(
+                "\n       WARNING: the certificate is not valid yet, it starts in 3 min"
+            ),
+            "{early}"
+        );
+    }
+
+    #[test]
+    fn refused_request_says_so_and_keeps_the_facts() {
+        let details = valid(Lang::En, Validity::Expired(mins(125)));
+        let text = render_refused(&details);
+        assert_eq!(text.title, "YubiKey: request refused");
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "The request was refused. The key was not used.");
+        assert_eq!(lines[1], "");
+        // Nothing here asks for a touch.
+        assert!(
+            !text.body.contains(Lang::En.texts().touch_heading),
+            "{}",
+            text.body
+        );
+        // The same facts as in the dialog of a request that goes through.
+        let touch = render(&details);
+        let facts_of = |body: &str| body.split_once("\n\n").unwrap().1.to_string();
+        assert_eq!(facts_of(&text.body), facts_of(&touch.body));
+        assert_eq!(
+            render_refused(&valid(Lang::Ru, Validity::Expired(mins(1)))).title,
+            "YubiKey: запрос отклонён"
+        );
+    }
+
+    #[test]
+    fn stale_certificate_of_a_file_is_described_with_its_file() {
+        let certificate = Certificate {
+            key_id: "vault-token-1".into(),
+            principals: vec!["alice".into(), "root".into()],
+            validity: Validity::Expired(mins(50 * 60)),
+        };
+        let text = render_stale(
+            Lang::En,
+            &certificate,
+            Path::new("/home/alice/.ssh/id_yk-cert.pub"),
+        );
+        assert_eq!(text.title, "SSH certificate: time to renew");
+        assert_eq!(
+            text.body,
+            "A certificate for a key of the YubiKey is out of date. It is not offered to servers.\n\
+             \n\
+             Certificate: vault-token-1\n\
+             Issued for: alice, root\n\
+             WARNING: the certificate expired 2 d 2 h ago\n\
+             File: /home/alice/.ssh/id_yk-cert.pub"
+        );
+        assert_eq!(text.mark, None);
+        let russian = render_stale(Lang::Ru, &certificate, Path::new("/x/id-cert.pub"));
+        assert!(
+            russian.body.ends_with("\nФайл: /x/id-cert.pub"),
+            "{}",
+            russian.body
+        );
+    }
+
+    #[test]
+    fn file_name_cannot_add_a_line_to_the_window() {
+        let certificate = Certificate {
+            key_id: "id".into(),
+            principals: Vec::new(),
+            validity: Validity::Expired(mins(1)),
+        };
+        let usual = render_stale(Lang::En, &certificate, Path::new("/x/id-cert.pub"));
+        let odd = render_stale(
+            Lang::En,
+            &certificate,
+            Path::new("/x/a\nWARNING: touch the key now-cert.pub"),
+        );
+        assert_eq!(odd.body.lines().count(), usual.body.lines().count());
     }
 }

@@ -7,14 +7,15 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ssh_agent_lib::ssh_encoding::Encode;
 use ssh_agent_lib::ssh_encoding::base64::{Base64, Encoding};
 use ssh_key::public::KeyData;
 
 use crate::cert::{self, Certificate};
+use crate::prompt::Validity;
 use crate::request;
 
 /// What ends the name of a certificate file, as `ssh` and `ssh-add` expect.
@@ -58,14 +59,38 @@ impl UserCertificate {
         self.valid_after <= now && now < self.valid_before
     }
 
+    /// Where `now`, in seconds of the Unix epoch, stands in the period
+    /// the certificate is good for. The latest moment there is stands for
+    /// "no end", which is what `ssh-keygen` issues by default.
+    pub fn validity_at(&self, now: u64) -> Validity {
+        let span = |from: u64, to: u64| Duration::from_secs(to - from);
+        if now < self.valid_after {
+            Validity::NotYet(span(now, self.valid_after))
+        } else if now >= self.valid_before {
+            Validity::Expired(span(self.valid_before, now))
+        } else if self.valid_before == u64::MAX {
+            Validity::Unlimited
+        } else {
+            Validity::Left(span(now, self.valid_before))
+        }
+    }
+
+    /// Where the clock of this machine stands in that period.
+    pub fn validity(&self) -> Validity {
+        self.validity_at(now())
+    }
+
     /// Whether the certificate is within its validity period now. A server
     /// refuses one that is not, so offering it only wastes an attempt.
     pub fn is_current(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.is_current_at(now)
+        self.is_current_at(now())
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The user certificate that the login in `data` presents to the server,
@@ -83,9 +108,10 @@ pub fn presented(data: &[u8], signer: &[u8]) -> Option<UserCertificate> {
     (signer == key || signer == presented).then_some(certificate)
 }
 
-/// The user certificates in the files `*-cert.pub` of `directory`, in the
-/// order of the file names. A file that is not a certificate is passed over.
-pub fn in_directory(directory: &Path) -> Vec<UserCertificate> {
+/// The user certificates in the files `*-cert.pub` of `directory`, each
+/// with its file, in the order of the file names. A file that is not a
+/// certificate is passed over.
+pub fn in_directory(directory: &Path) -> Vec<(PathBuf, UserCertificate)> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(e) => {
@@ -111,7 +137,7 @@ pub fn in_directory(directory: &Path) -> Vec<UserCertificate> {
             if certificate.is_none() {
                 log::debug!("{} is not a user certificate", path.display());
             }
-            certificate
+            Some((path.clone(), certificate?))
         })
         .collect()
 }
@@ -292,5 +318,64 @@ mod tests {
         let mine = blob(&public_key(dir.path(), "mine"));
         assert!(presented(&login(&mine), &mine).is_none());
         assert!(presented(b"SSHSIG and what follows", &mine).is_none());
+    }
+
+    fn valid(valid_after: u64, valid_before: u64) -> UserCertificate {
+        UserCertificate {
+            blob: Vec::new(),
+            public_key: public_key(keys().path(), "mine"),
+            key_id: String::new(),
+            principals: Vec::new(),
+            valid_after,
+            valid_before,
+        }
+    }
+
+    #[test]
+    fn validity_says_how_long_is_left_or_how_long_ago_it_ended() {
+        let certificate = valid(1000, 2000);
+        let secs = Duration::from_secs;
+        assert_eq!(certificate.validity_at(400), Validity::NotYet(secs(600)));
+        assert_eq!(certificate.validity_at(1000), Validity::Left(secs(1000)));
+        assert_eq!(certificate.validity_at(1999), Validity::Left(secs(1)));
+        // The end itself is outside the period, as for a server.
+        assert_eq!(certificate.validity_at(2000), Validity::Expired(secs(0)));
+        assert_eq!(certificate.validity_at(5600), Validity::Expired(secs(3600)));
+    }
+
+    #[test]
+    fn certificate_without_an_end_is_unlimited_once_it_has_started() {
+        let certificate = valid(1000, u64::MAX);
+        assert_eq!(certificate.validity_at(1000), Validity::Unlimited);
+        assert_eq!(certificate.validity_at(u64::MAX - 1), Validity::Unlimited);
+        assert_eq!(
+            certificate.validity_at(940),
+            Validity::NotYet(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn validity_agrees_with_whether_a_server_would_take_the_certificate() {
+        let certificate = valid(1000, 2000);
+        for now in [0, 999, 1000, 1500, 1999, 2000, 9000] {
+            assert_eq!(
+                certificate.validity_at(now).is_out_of_date(),
+                !certificate.is_current_at(now),
+                "{now}"
+            );
+        }
+    }
+
+    #[test]
+    fn certificates_of_a_directory_come_with_their_files() {
+        let dir = keys();
+        issue(dir.path(), "mine", &["-n", "alice"]);
+        std::fs::write(dir.path().join("notes-cert.pub"), "not a certificate").unwrap();
+
+        let found = in_directory(dir.path());
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, dir.path().join("mine-cert.pub"));
+        assert_eq!(found[0].1.principals, ["alice"]);
     }
 }
