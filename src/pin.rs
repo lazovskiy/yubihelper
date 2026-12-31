@@ -1,5 +1,6 @@
 //! Asking for the PIV PIN and remembering it.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::ops::Deref;
@@ -12,12 +13,13 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::alias::{self, Names};
 use crate::daemon;
 use crate::i18n::Lang;
 use crate::locked;
 use crate::platform;
 use crate::prompt::Text;
-use crate::token::TokenError;
+use crate::token::{PinAnswer, TokenError};
 
 /// The PIN. Wiped from memory when dropped, and not printable: `{:?}` gives
 /// a placeholder and there is no `{}`, so a PIN that ends up in a log line
@@ -122,9 +124,40 @@ impl PinEntry {
     /// request is gone, the dialog is closed.
     pub fn ask(&self, text: &Text, abandoned: &dyn Fn() -> bool) -> Result<Pin, TokenError> {
         match self {
-            Self::Program(command) => ask_program(command, text, abandoned),
+            Self::Program(command) => {
+                ask_program(command, text, None, abandoned).map(|answer| answer.pin)
+            }
             // pinentry shows one text; it cannot be closed from here.
             Self::Pinentry => ask(&text.body, None, text.lang),
+        }
+    }
+
+    /// Asks for the PIN of a key and lets the user give the key and its
+    /// device aliases on the way, starting from `names`. `renaming`: the
+    /// user was at the aliases already, with a PIN that was then refused.
+    ///
+    /// A dialog program is told of the aliases in `YKH_ALIASES=1`,
+    /// `YKH_ALIAS_DEVICE`, `YKH_ALIAS_KEY` and `YKH_ALIAS_OPEN`, and of
+    /// `defaults`, the names that stand in for an alias that is not set, in
+    /// `YKH_ALIAS_DEVICE_DEFAULT` and `YKH_ALIAS_KEY_DEFAULT`. To change
+    /// them it prints two more lines after the PIN: the alias of the device
+    /// and the alias of the key. A program that prints the PIN alone leaves
+    /// them as they are, and so does pinentry.
+    pub fn ask_with_names(
+        &self,
+        text: &Text,
+        names: &Names,
+        defaults: &Names,
+        renaming: bool,
+        abandoned: &dyn Fn() -> bool,
+    ) -> Result<PinAnswer, TokenError> {
+        match self {
+            Self::Program(command) => {
+                ask_program(command, text, Some((names, defaults, renaming)), abandoned)
+            }
+            Self::Pinentry => self
+                .ask(text, abandoned)
+                .map(|pin| PinAnswer { pin, names: None }),
         }
     }
 }
@@ -132,11 +165,35 @@ impl PinEntry {
 fn ask_program(
     command: &[String],
     text: &Text,
+    names: Option<(&Names, &Names, bool)>,
     abandoned: &dyn Fn() -> bool,
-) -> Result<Pin, TokenError> {
+) -> Result<PinAnswer, TokenError> {
     let failed = |what: &str| TokenError::Device(format!("PIN dialog: {what}"));
     let (program, args) = command.split_first().ok_or_else(|| failed("no command"))?;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    // Whatever the agent itself was started with is not for the dialog.
+    for name in [
+        "YKH_ALIASES",
+        "YKH_ALIAS_DEVICE",
+        "YKH_ALIAS_KEY",
+        "YKH_ALIAS_DEVICE_DEFAULT",
+        "YKH_ALIAS_KEY_DEFAULT",
+        "YKH_ALIAS_OPEN",
+    ] {
+        command.env_remove(name);
+    }
+    if let Some((names, defaults, renaming)) = names {
+        command
+            .env("YKH_ALIASES", "1")
+            .env("YKH_ALIAS_DEVICE", &names.device)
+            .env("YKH_ALIAS_KEY", &names.key)
+            .env("YKH_ALIAS_DEVICE_DEFAULT", &defaults.device)
+            .env("YKH_ALIAS_KEY_DEFAULT", &defaults.key);
+        if renaming {
+            command.env("YKH_ALIAS_OPEN", "1");
+        }
+    }
+    let mut child = command
         .args(args)
         .env("YKH_TITLE", &text.title)
         .env("YKH_TEXT", &text.body)
@@ -170,8 +227,9 @@ fn ask_program(
         Some(EXIT_CANCELLED) => return Err(TokenError::PinCancelled),
         _ => return Err(failed(&format!("ended with {status}"))),
     }
-    // A PIN is a few bytes: it was waiting in the pipe when the dialog exited.
-    let mut buffer = Zeroizing::new([0u8; 64]);
+    // A PIN and two aliases are few bytes: they were waiting in the pipe
+    // when the dialog exited.
+    let mut buffer = Zeroizing::new([0u8; 512]);
     let mut len = 0;
     if let Some(mut output) = child.stdout.take() {
         while len < buffer.len() {
@@ -182,13 +240,26 @@ fn ask_program(
             }
         }
     }
-    let pin = std::str::from_utf8(&buffer[..len])
-        .map_err(|_| failed("the answer is not text"))?
-        .trim_end_matches(['\r', '\n']);
+    let answer =
+        std::str::from_utf8(&buffer[..len]).map_err(|_| failed("the answer is not text"))?;
+    let mut lines = answer.split('\n').map(|line| line.trim_end_matches('\r'));
+    let pin = lines.next().unwrap_or_default();
     if pin.is_empty() {
         return Err(TokenError::PinCancelled);
     }
-    Ok(Pin::new(pin.to_owned()))
+    // Aliases are taken only from a dialog that was offered them, and only
+    // when both lines are there: a line break after the PIN is not two.
+    let typed = match (names, lines.next(), lines.next()) {
+        (Some(_), Some(device), Some(key)) => Some(Names {
+            device: alias::clean(device),
+            key: alias::clean(key),
+        }),
+        _ => None,
+    };
+    Ok(PinAnswer {
+        pin: Pin::new(pin.to_owned()),
+        names: typed,
+    })
 }
 
 /// How often the thread that wipes an expired PIN looks at the clock. Its
@@ -198,8 +269,9 @@ const EXPIRY_CHECK: Duration = Duration::from_secs(30);
 
 /// Keeps the PIN in memory so that the user types it once, not per signature.
 ///
-/// The PIN is remembered for one device, identified by its serial number: a
-/// PIN sent to another device would cost that device one of its few retries.
+/// A PIN is remembered for the device it was typed for, identified by its
+/// serial number: a PIN sent to another device would cost that device one of
+/// its few retries. Several devices have a PIN each.
 ///
 /// A PIN with a time to live is wiped when that time is over, not when it
 /// is next asked for. The time is counted on a clock that runs while the
@@ -212,7 +284,8 @@ pub struct PinCache {
 
 #[derive(Default)]
 struct Held {
-    entry: Option<Entry>,
+    /// By the serial number of the device.
+    entries: HashMap<u32, Entry>,
     /// Counts the times the cache was told to forget, see [`Epoch`].
     cleared: u64,
     /// Counts the PINs stored, to tell one entry from the next.
@@ -222,7 +295,6 @@ struct Held {
 struct Entry {
     /// Which of the stored PINs this is.
     serial: u64,
-    device: u32,
     pin: Pin,
     /// When it was stored, on [`platform::time_through_sleep`].
     stored: Duration,
@@ -255,14 +327,19 @@ impl PinCache {
     /// The remembered PIN of `device`, if there is one and it has not expired.
     pub fn get(&self, device: u32) -> Option<Pin> {
         let mut held = self.held();
-        let usable = held
-            .entry
-            .as_ref()
-            .is_some_and(|e| e.device == device && self.ttl.is_none_or(|ttl| !e.expired(ttl)));
-        if !usable {
-            held.entry = None;
+        let expired = held
+            .entries
+            .get(&device)
+            .is_some_and(|e| self.ttl.is_some_and(|ttl| e.expired(ttl)));
+        if expired {
+            held.entries.remove(&device);
         }
-        held.entry.as_ref().map(|e| e.pin.clone())
+        held.entries.get(&device).map(|e| e.pin.clone())
+    }
+
+    /// Forgets the PIN of one device: the device has refused it.
+    pub fn forget_device(&self, device: u32) {
+        self.held().entries.remove(&device);
     }
 
     /// The present stretch; taken before the PIN is asked for and given to
@@ -287,26 +364,28 @@ impl PinCache {
         }
         held.stored += 1;
         let serial = held.stored;
-        held.entry = Some(Entry {
-            serial,
+        held.entries.insert(
             device,
-            pin: pin.clone(),
-            stored: platform::time_through_sleep(),
-        });
+            Entry {
+                serial,
+                pin: pin.clone(),
+                stored: platform::time_through_sleep(),
+            },
+        );
         drop(held);
         if let Some(ttl) = self.ttl {
-            self.wipe_when_expired(serial, ttl);
+            self.wipe_when_expired(device, serial, ttl);
         }
     }
 
-    /// Starts the thread that wipes the entry `serial` once it is older
-    /// than `ttl`. The thread ends as soon as that entry is gone.
-    fn wipe_when_expired(&self, serial: u64, ttl: Duration) {
+    /// Starts the thread that wipes the entry `serial` of `device` once it
+    /// is older than `ttl`. The thread ends as soon as that entry is gone.
+    fn wipe_when_expired(&self, device: u32, serial: u64, ttl: Duration) {
         let held = self.held.clone();
         let watch = move || {
             loop {
                 let mut held = locked(&held);
-                let left = match &held.entry {
+                let left = match held.entries.get(&device) {
                     Some(entry) if entry.serial == serial => {
                         let age = platform::time_through_sleep().saturating_sub(entry.stored);
                         ttl.saturating_sub(age)
@@ -314,7 +393,7 @@ impl PinCache {
                     _ => return,
                 };
                 if left.is_zero() {
-                    held.entry = None;
+                    held.entries.remove(&device);
                     return;
                 }
                 drop(held);
@@ -330,11 +409,11 @@ impl PinCache {
         }
     }
 
-    /// Forgets the PIN, and with it any PIN that is being typed or waits
+    /// Forgets every PIN, and with it any PIN that is being typed or waits
     /// for a touch right now.
     pub fn clear(&self) {
         let mut held = self.held();
-        held.entry = None;
+        held.entries.clear();
         held.cleared += 1;
     }
 }
@@ -384,13 +463,215 @@ mod tests {
         assert!(cache.get(DEVICE).is_none());
     }
 
+    /// A PIN dialog that is a shell script: it notes what it was told of
+    /// the aliases and prints `answer`.
+    fn dialog(directory: &std::path::Path, answer: &str) -> PinEntry {
+        let script = directory.join("pin-dialog");
+        let told = directory.join("told");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$YKH_ALIASES\" \"$YKH_ALIAS_DEVICE\" \
+                 \"$YKH_ALIAS_KEY\" \"$YKH_ALIAS_OPEN\" > '{}'\nprintf '%s|%s' \
+                 \"$YKH_ALIAS_DEVICE_DEFAULT\" \"$YKH_ALIAS_KEY_DEFAULT\" > '{}'\n\
+                 printf '{answer}'\n",
+                told.display(),
+                directory.join("told-defaults").display()
+            ),
+        )
+        .unwrap();
+        // Run by the shell and not by itself: a file written a moment ago
+        // cannot be executed while a test on another thread is starting a
+        // program of its own ("Text file busy").
+        PinEntry::Program(vec![
+            "/bin/sh".to_string(),
+            script.to_string_lossy().into_owned(),
+        ])
+    }
+
+    fn text() -> Text {
+        Text {
+            title: "PIN".to_string(),
+            body: "Enter the PIN".to_string(),
+            mark: None,
+            lang: Lang::En,
+        }
+    }
+
+    fn names(device: &str, key: &str) -> Names {
+        Names {
+            device: device.to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    #[test]
+    fn dialog_is_told_the_aliases_and_its_answer_brings_new_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = dialog(directory.path(), "123456\\nwork\\nprod");
+        let answer = entry
+            .ask_with_names(
+                &text(),
+                &names("old", ""),
+                &Names::default(),
+                false,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(answer.pin.as_str(), "123456");
+        assert_eq!(answer.names, Some(names("work", "prod")));
+        let told = std::fs::read_to_string(directory.path().join("told")).unwrap();
+        assert_eq!(told, "1|old||");
+    }
+
+    /// The dialog shows these names in the fields of aliases that are not
+    /// set.
+    #[test]
+    fn dialog_is_told_how_the_key_is_named_without_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = dialog(directory.path(), "123456");
+        entry
+            .ask_with_names(
+                &text(),
+                &names("work", ""),
+                &names("YubiKey #12345678", "PIV 9a"),
+                false,
+                &|| false,
+            )
+            .unwrap();
+        let told = std::fs::read_to_string(directory.path().join("told-defaults")).unwrap();
+        assert_eq!(told, "YubiKey #12345678|PIV 9a");
+    }
+
+    #[test]
+    fn dialog_is_told_when_the_user_was_at_the_aliases_already() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = dialog(directory.path(), "123456");
+        entry
+            .ask_with_names(
+                &text(),
+                &names("work", "prod"),
+                &Names::default(),
+                true,
+                &|| false,
+            )
+            .unwrap();
+        let told = std::fs::read_to_string(directory.path().join("told")).unwrap();
+        assert_eq!(told, "1|work|prod|1");
+    }
+
+    /// A dialog program written before there were aliases prints the PIN
+    /// and a line break.
+    #[test]
+    fn pin_alone_leaves_the_aliases_as_they_are() {
+        for answer in ["123456", "123456\\n", "123456\\r\\n"] {
+            let directory = tempfile::tempdir().unwrap();
+            let answer = dialog(directory.path(), answer)
+                .ask_with_names(
+                    &text(),
+                    &names("work", "prod"),
+                    &Names::default(),
+                    false,
+                    &|| false,
+                )
+                .unwrap();
+            assert_eq!(answer.pin.as_str(), "123456");
+            assert_eq!(answer.names, None);
+        }
+    }
+
+    #[test]
+    fn empty_lines_after_the_pin_take_the_aliases_away() {
+        let directory = tempfile::tempdir().unwrap();
+        let answer = dialog(directory.path(), "123456\\n\\n")
+            .ask_with_names(
+                &text(),
+                &names("work", "prod"),
+                &Names::default(),
+                false,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(answer.names, Some(names("", "")));
+    }
+
+    #[test]
+    fn aliases_from_the_dialog_are_cleaned() {
+        let directory = tempfile::tempdir().unwrap();
+        let long = "a".repeat(60);
+        let answer = dialog(directory.path(), &format!("123456\\n  wo\\trk \\n{long}"))
+            .ask_with_names(
+                &text(),
+                &Names::default(),
+                &Names::default(),
+                false,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(answer.names, Some(names("work", &"a".repeat(24))));
+    }
+
+    /// Asked for the PIN alone, the dialog hears nothing of aliases, and
+    /// what it prints after the PIN is not taken for any.
+    #[test]
+    fn dialog_asked_for_the_pin_alone_is_not_told_of_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = dialog(directory.path(), "123456\\nwork\\nprod");
+        let pin = entry.ask(&text(), &|| false).unwrap();
+        assert_eq!(pin.as_str(), "123456");
+        let told = std::fs::read_to_string(directory.path().join("told")).unwrap();
+        assert_eq!(told, "|||");
+    }
+
     #[test]
     fn pin_of_one_device_is_never_offered_to_another() {
         let cache = PinCache::new(None);
         cache.store(DEVICE, &pin("123456"));
         assert!(cache.get(2222).is_none());
-        // Seeing another device also ends the memory of the first one.
+    }
+
+    #[test]
+    fn every_device_has_a_pin_of_its_own() {
+        let cache = PinCache::new(None);
+        cache.store(DEVICE, &pin("123456"));
+        cache.store(2222, &pin("654321"));
+        let of = |device| cache.get(device).map(|pin| String::clone(&pin));
+        assert_eq!(of(DEVICE).as_deref(), Some("123456"));
+        assert_eq!(of(2222).as_deref(), Some("654321"));
+        // Asking for a device that has none takes nothing from the others.
+        assert!(cache.get(3333).is_none());
+        assert_eq!(of(DEVICE).as_deref(), Some("123456"));
+    }
+
+    #[test]
+    fn pin_refused_by_one_device_is_forgotten_for_that_device_only() {
+        let cache = PinCache::new(None);
+        cache.store(DEVICE, &pin("123456"));
+        cache.store(2222, &pin("654321"));
+        cache.forget_device(DEVICE);
         assert!(cache.get(DEVICE).is_none());
+        assert!(cache.get(2222).is_some());
+    }
+
+    #[test]
+    fn forgetting_the_pin_forgets_it_for_every_device() {
+        let cache = PinCache::new(None);
+        cache.store(DEVICE, &pin("123456"));
+        cache.store(2222, &pin("654321"));
+        cache.clear();
+        assert!(cache.get(DEVICE).is_none());
+        assert!(cache.get(2222).is_none());
+    }
+
+    #[test]
+    fn pin_of_one_device_expires_apart_from_the_others() {
+        let cache = PinCache::new(Some(Duration::from_millis(60)));
+        cache.store(DEVICE, &pin("123456"));
+        std::thread::sleep(Duration::from_millis(40));
+        cache.store(2222, &pin("654321"));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(cache.get(DEVICE).is_none());
+        assert!(cache.get(2222).is_some());
     }
 
     #[test]
@@ -412,7 +693,7 @@ mod tests {
     /// The entry itself, not what `get` would answer: `get` drops an
     /// expired entry on its own.
     fn holds_a_pin(cache: &PinCache) -> bool {
-        cache.held().entry.is_some()
+        !cache.held().entries.is_empty()
     }
 
     #[test]

@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::cell::Cell;
 use std::rc::Rc;
+use yubihelper::alias::Names;
 use yubihelper::i18n::Lang;
 use yubihelper::tags::ALPHABET;
 use yubihelper::ui::{Kind, Outcome, State, View, draw, measure, with_emoji_font};
@@ -1059,4 +1060,367 @@ fn typed_secret_is_not_shown() {
     assert!(harness.query_by_label("●●●●●●●").is_some());
     press(&mut harness, Key::Escape);
     assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+fn names(device: &str, key: &str) -> Names {
+    Names {
+        device: device.to_string(),
+        key: key.to_string(),
+    }
+}
+
+/// The PIN dialog of a key that can be given aliases. `open`: the fields
+/// are shown from the start.
+fn pin_dialog_with_names(names: Names, open: bool) -> Harness<'static, State> {
+    let view = view(Kind::Pin);
+    Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 520.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::with_names(names, open),
+        )
+}
+
+const ALIAS_LINK: &str = "Задать алиас →";
+/// The link while the fields are open.
+const ALIAS_LINK_BACK: &str = "Задать алиас ←";
+const DEVICE_FIELD: &str = "Алиас устройства";
+const KEY_FIELD: &str = "Алиас слота";
+
+fn field<'a>(harness: &'a Harness<'_, State>, label: &'a str) -> egui_kittest::Node<'a> {
+    harness.get_by_role_and_label(egui::accesskit::Role::TextInput, label)
+}
+
+fn has_field(harness: &Harness<'_, State>, label: &str) -> bool {
+    harness
+        .query_by_role_and_label(egui::accesskit::Role::TextInput, label)
+        .is_some()
+}
+
+fn open_the_aliases(harness: &mut Harness<'_, State>) {
+    harness.get_by_label(ALIAS_LINK).click();
+    harness.run();
+}
+
+#[test]
+fn only_a_pin_dialog_that_was_told_of_aliases_offers_them() {
+    let harness = dialog(Kind::Pin);
+    assert!(harness.query_by_label(ALIAS_LINK).is_none());
+    let harness = secret_dialog();
+    assert!(harness.query_by_label(ALIAS_LINK).is_none());
+
+    let harness = pin_dialog_with_names(Names::default(), false);
+    assert!(harness.query_by_label(ALIAS_LINK).is_some());
+}
+
+#[test]
+fn fields_for_the_aliases_are_hidden_until_the_link_is_clicked() {
+    let mut harness = pin_dialog_with_names(Names::default(), false);
+    assert!(!has_field(&harness, DEVICE_FIELD));
+    assert!(!has_field(&harness, KEY_FIELD));
+    open_the_aliases(&mut harness);
+    assert!(has_field(&harness, DEVICE_FIELD));
+    assert!(has_field(&harness, KEY_FIELD));
+    // The link closes them as it opened them, and its arrow says so.
+    assert!(harness.query_by_label(ALIAS_LINK).is_none());
+    harness.get_by_label(ALIAS_LINK_BACK).click();
+    harness.run();
+    assert!(!has_field(&harness, DEVICE_FIELD));
+    assert!(harness.query_by_label(ALIAS_LINK_BACK).is_none());
+    assert!(harness.query_by_label(ALIAS_LINK).is_some());
+}
+
+#[test]
+fn pin_alone_is_the_answer_when_the_aliases_were_not_opened() {
+    let mut harness = pin_dialog_with_names(names("work", "prod"), false);
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, pin("123456"));
+}
+
+#[test]
+fn typed_aliases_come_with_the_pin() {
+    let mut harness = pin_dialog_with_names(Names::default(), false);
+    type_text(&mut harness, "123456");
+    open_the_aliases(&mut harness);
+    // Typing goes to the first of the fields that were opened.
+    assert!(field(&harness, DEVICE_FIELD).is_focused());
+    type_text(&mut harness, "work");
+    press(&mut harness, Key::Tab);
+    assert!(field(&harness, KEY_FIELD).is_focused());
+    type_text(&mut harness, "prod");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names("work", "prod"),
+        ))
+    );
+}
+
+/// What is typed for an alias is not typed into the PIN, and the other way
+/// round.
+#[test]
+fn alias_and_pin_do_not_get_into_each_other() {
+    let mut harness = pin_dialog_with_names(Names::default(), false);
+    open_the_aliases(&mut harness);
+    type_text(&mut harness, "987650");
+    press(&mut harness, Key::Backspace);
+    // Nothing was typed as the PIN, so there is nothing to send.
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, None);
+    assert!(harness.query_by_label_contains("●").is_none());
+
+    // A click on the text takes the typing away from the alias.
+    harness.get_by_label_contains("PIN:").click();
+    harness.run();
+    assert!(!field(&harness, DEVICE_FIELD).is_focused());
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names("98765", ""),
+        ))
+    );
+}
+
+#[test]
+fn aliases_the_key_has_are_there_to_be_changed() {
+    let mut harness = pin_dialog_with_names(names("work", "prod"), false);
+    open_the_aliases(&mut harness);
+    assert_eq!(
+        field(&harness, DEVICE_FIELD).value().as_deref(),
+        Some("work")
+    );
+    assert_eq!(field(&harness, KEY_FIELD).value().as_deref(), Some("prod"));
+    // The caret is at the end of what is there.
+    type_text(&mut harness, "2");
+    harness.get_by_label_contains("PIN:").click();
+    harness.run();
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names("work2", "prod"),
+        ))
+    );
+}
+
+/// After a PIN that the key refused the dialog comes again with the
+/// aliases the user had typed: the fields are open, and typing goes to the
+/// PIN, which is what has to be typed anew.
+#[test]
+fn dialog_that_comes_again_shows_the_aliases_and_takes_the_pin() {
+    let mut harness = pin_dialog_with_names(names("work", "prod"), true);
+    harness.run();
+    assert_eq!(
+        field(&harness, DEVICE_FIELD).value().as_deref(),
+        Some("work")
+    );
+    assert!(!field(&harness, DEVICE_FIELD).is_focused());
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names("work", "prod"),
+        ))
+    );
+}
+
+#[test]
+fn alias_is_cut_at_its_greatest_length_and_has_no_spaces_around() {
+    let mut harness = pin_dialog_with_names(Names::default(), false);
+    open_the_aliases(&mut harness);
+    type_text(&mut harness, &"я".repeat(40));
+    press(&mut harness, Key::Tab);
+    type_text(&mut harness, "  prod  ");
+    harness.get_by_label_contains("PIN:").click();
+    harness.run();
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names(&"я".repeat(24), "prod"),
+        ))
+    );
+}
+
+#[test]
+fn emptied_alias_is_sent_as_empty() {
+    let mut harness = pin_dialog_with_names(names("w", ""), false);
+    open_the_aliases(&mut harness);
+    press(&mut harness, Key::Backspace);
+    harness.get_by_label_contains("PIN:").click();
+    harness.run();
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names("", ""),
+        ))
+    );
+}
+
+#[test]
+fn outcome_with_aliases_does_not_show_the_pin_when_printed() {
+    let outcome = Outcome::PinAndNames(Zeroizing::new("123456".to_string()), names("a", "b"));
+    assert!(!format!("{outcome:?}").contains("123456"));
+}
+
+#[test]
+fn touch_dialog_and_question_offer_no_aliases() {
+    for kind in [Kind::Touch, Kind::Confirm] {
+        let view = view(kind);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+            .build_ui_state(
+                move |ui, state| {
+                    draw(ui, &view, state);
+                },
+                State::with_names(Names::default(), true),
+            );
+        harness.run();
+        assert!(harness.query_by_label(ALIAS_LINK).is_none());
+        assert!(!has_field(&harness, DEVICE_FIELD));
+    }
+}
+
+/// The PIN dialog of a key whose device is YubiKey #40777423 and whose slot
+/// is 9a, with the fields of the aliases open and typing going to the PIN.
+fn pin_dialog_with_defaults(aliases: Names) -> Harness<'static, State> {
+    let view = view(Kind::Pin);
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 520.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::with_names(aliases, true).with_defaults(names("YubiKey #40777423", "PIV 9a")),
+        );
+    harness.run();
+    harness
+}
+
+/// What a field shows, dimmed, in place of what is typed into it.
+fn shown_instead(harness: &Harness<'_, State>, label: &str) -> String {
+    use egui_kittest::kittest::NodeT;
+    field(harness, label)
+        .accesskit_node()
+        .placeholder()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn field_without_an_alias_shows_how_the_key_is_named_now() {
+    let harness = pin_dialog_with_defaults(names("", ""));
+    assert_eq!(shown_instead(&harness, DEVICE_FIELD), "YubiKey #40777423");
+    assert_eq!(shown_instead(&harness, KEY_FIELD), "PIV 9a");
+    // It is shown, not typed: the field itself is empty.
+    assert_eq!(
+        field(&harness, DEVICE_FIELD).value().unwrap_or_default(),
+        ""
+    );
+    assert_eq!(field(&harness, KEY_FIELD).value().unwrap_or_default(), "");
+}
+
+/// As with the PIN: the name goes away with the first character typed,
+/// not when the field is gone to.
+#[test]
+fn name_in_an_empty_field_stays_until_something_is_typed() {
+    let mut harness = pin_dialog_with_defaults(names("", ""));
+    field(&harness, DEVICE_FIELD).click();
+    harness.run();
+    assert!(field(&harness, DEVICE_FIELD).is_focused());
+    assert_eq!(shown_instead(&harness, DEVICE_FIELD), "YubiKey #40777423");
+    type_text(&mut harness, "w");
+    assert_eq!(field(&harness, DEVICE_FIELD).value().as_deref(), Some("w"));
+    assert_eq!(shown_instead(&harness, DEVICE_FIELD), "");
+    // The other field is as it was.
+    assert_eq!(shown_instead(&harness, KEY_FIELD), "PIV 9a");
+    // Emptied again, the field shows the name again.
+    press(&mut harness, Key::Backspace);
+    assert_eq!(shown_instead(&harness, DEVICE_FIELD), "YubiKey #40777423");
+}
+
+#[test]
+fn going_to_a_field_with_an_alias_keeps_the_alias() {
+    let mut harness = pin_dialog_with_defaults(names("work", ""));
+    field(&harness, DEVICE_FIELD).click();
+    harness.run();
+    assert_eq!(
+        field(&harness, DEVICE_FIELD).value().as_deref(),
+        Some("work")
+    );
+}
+
+/// The name shown in an empty field is not an alias: the answer has none.
+#[test]
+fn name_shown_in_an_empty_field_is_not_sent_as_an_alias() {
+    let mut harness = pin_dialog_with_defaults(names("", ""));
+    type_text(&mut harness, "123456");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::PinAndNames(
+            Zeroizing::new("123456".to_string()),
+            names("", ""),
+        ))
+    );
+}
+
+#[test]
+fn fields_of_the_aliases_are_side_by_side() {
+    let harness = pin_dialog_with_defaults(names("work", "prod"));
+    let device = field(&harness, DEVICE_FIELD).rect();
+    let key = field(&harness, KEY_FIELD).rect();
+    assert_eq!(device.top(), key.top());
+    assert_eq!(device.bottom(), key.bottom());
+    assert!(device.right() < key.left());
+}
+
+/// With `YKH_SNAPSHOT_DIR` set, draws the PIN dialog with the aliases open.
+#[test]
+fn draw_aliases_for_inspection() {
+    let Some(dir) = std::env::var_os("YKH_SNAPSHOT_DIR") else {
+        return;
+    };
+    let view = view(Kind::Pin);
+    let size = measure(&view, None) + egui::Vec2::new(0.0, 80.0);
+    for (name, open, aliases) in [
+        ("pin-aliases-closed.png", false, names("work", "prod")),
+        ("pin-aliases-open.png", true, names("work", "prod")),
+        ("pin-aliases-unset.png", true, names("", "")),
+        ("pin-aliases-half.png", true, names("work", "")),
+    ] {
+        let view = view.clone();
+        let mut harness = Harness::builder()
+            .with_size(size + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+            .wgpu()
+            .build_ui_state(
+                move |ui, state| {
+                    draw(ui, &view, state);
+                },
+                State::with_names(aliases.clone(), open)
+                    .with_defaults(names("YubiKey #40777423", "PIV 9a")),
+            );
+        harness.run_steps(4);
+        let image = harness.render().expect("rendering");
+        image
+            .save(std::path::Path::new(&dir).join(name))
+            .expect("saving the picture");
+    }
 }

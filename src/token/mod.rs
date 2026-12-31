@@ -11,6 +11,7 @@ pub mod watch;
 use ssh_key::Signature;
 use ssh_key::public::KeyData;
 
+use crate::alias::Names;
 use crate::pin::Pin;
 
 /// Whether a signature with a key blocks on a physical touch.
@@ -67,6 +68,36 @@ pub trait Attendant {
     /// Asks the user for the PIN. `request` says what it is for, `error`
     /// what was wrong with the previous attempt.
     fn pin(&mut self, request: &str, error: Option<&str>) -> Result<Pin, TokenError>;
+
+    /// Asks the user for the PIN of a key that can be given aliases on the
+    /// way. Whoever cannot take aliases asks for the PIN alone.
+    fn pin_with_names(&mut self, ask: &PinAsk<'_>) -> Result<PinAnswer, TokenError> {
+        self.pin(ask.request, ask.error)
+            .map(|pin| PinAnswer { pin, names: None })
+    }
+}
+
+/// What the user is asked when the PIN is needed.
+pub struct PinAsk<'a> {
+    /// What the PIN is for.
+    pub request: &'a str,
+    /// What was wrong with the previous attempt.
+    pub error: Option<&'a str>,
+    /// The aliases to start from: the ones the key has, or the ones typed
+    /// with a PIN that was then refused.
+    pub names: &'a Names,
+    /// How the device and the key are named without aliases: what a field
+    /// that is left empty stands for.
+    pub defaults: &'a Names,
+    /// The user was already at the aliases in the previous attempt.
+    pub renaming: bool,
+}
+
+pub struct PinAnswer {
+    pub pin: Pin,
+    /// The aliases the user wants the key and its device to have from now
+    /// on. `None`: the aliases were left alone.
+    pub names: Option<Names>,
 }
 
 /// All methods block and must be called off the async runtime threads.
@@ -84,6 +115,13 @@ pub trait Token: Send + Sync + 'static {
         flags: u32,
         attendant: &mut dyn Attendant,
     ) -> Result<Signature, TokenError>;
+
+    /// What the device that holds `key` is called, so that the user can
+    /// tell which one to touch: `YubiKey #12345678`, or with an alias
+    /// `work (YubiKey #12345678)`. `None`: the token has no such name.
+    fn device_name(&self, _key: &KeyData) -> Option<String> {
+        None
+    }
 
     /// Drops cached secrets such as the PIN.
     fn forget(&self) {}

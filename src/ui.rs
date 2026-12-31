@@ -10,7 +10,8 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Event, Key, Layout, RichText, Vec2, ViewportCommand};
 use zeroize::Zeroizing;
 
-use crate::i18n::Lang;
+use crate::alias::{self, ALIAS_MAX, Names};
+use crate::i18n::{Lang, Texts};
 use crate::locked;
 use crate::platform;
 
@@ -62,6 +63,12 @@ pub const PIN_MAX: usize = 8;
 pub const SECRET_MAX: usize = 1024;
 
 const PIN_DOT: &str = "●";
+/// The size of what is typed into the field of the PIN and into the fields
+/// of the aliases, and the height of a line of it.
+const PIN_FONT: f32 = 18.0;
+const PIN_HEIGHT: f32 = 22.0;
+/// The size of the names in front of the fields of the aliases.
+const ALIAS_NAME_FONT: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -96,6 +103,9 @@ pub enum Outcome {
     /// The question of the dialog was answered with a yes.
     Allowed,
     Pin(Zeroizing<String>),
+    /// The PIN, and the aliases the user wants the key and its device to
+    /// have once that PIN has been taken.
+    PinAndNames(Zeroizing<String>, Names),
 }
 
 /// Without the PIN, wherever an outcome gets printed.
@@ -105,8 +115,22 @@ impl std::fmt::Debug for Outcome {
             Self::Cancelled => "Cancelled",
             Self::Allowed => "Allowed",
             Self::Pin(_) => "Pin(..)",
+            Self::PinAndNames(..) => "PinAndNames(..)",
         })
     }
+}
+
+/// The aliases that the PIN dialog lets the user give to the key and to its
+/// device.
+struct Renaming {
+    names: Names,
+    /// How the device and the key are named without aliases. An empty
+    /// field shows these, dimmed, until something is typed into it.
+    defaults: Names,
+    /// The fields are shown. Only then are the aliases part of the answer.
+    open: bool,
+    /// The fields were opened just now: typing goes to the first of them.
+    opened_now: bool,
 }
 
 /// The button of a question that Enter presses.
@@ -129,6 +153,8 @@ pub struct State {
     enter_held: bool,
     /// The shortest and the longest of what may be typed, in bytes.
     length: (usize, usize),
+    /// `None`: the dialog offers no aliases.
+    renaming: Option<Renaming>,
     pub outcome: Option<Outcome>,
 }
 
@@ -142,6 +168,7 @@ impl Default for State {
             shown_at: None,
             enter_held: false,
             length: (PIN_MIN, PIN_MAX),
+            renaming: None,
             outcome: None,
         }
     }
@@ -158,6 +185,37 @@ impl State {
             length: (1, SECRET_MAX),
             ..Self::default()
         }
+    }
+
+    /// The state of a dialog that takes the PIN of a YubiKey and lets the
+    /// user give aliases to the key and to its device. `names` are the ones
+    /// to start from. `open`: the fields are shown from the start, for a
+    /// user who was at them with a PIN that was then refused.
+    pub fn with_names(names: Names, open: bool) -> Self {
+        Self {
+            renaming: Some(Renaming {
+                names: Names {
+                    device: alias::clean(&names.device),
+                    key: alias::clean(&names.key),
+                },
+                defaults: Names::default(),
+                open,
+                opened_now: false,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Says how the device and the key are named without aliases: an alias
+    /// field that is empty shows that name until something is typed into it.
+    pub fn with_defaults(mut self, defaults: Names) -> Self {
+        if let Some(renaming) = &mut self.renaming {
+            renaming.defaults = Names {
+                device: alias::clean(&defaults.device),
+                key: alias::clean(&defaults.key),
+            };
+        }
+        self
     }
 
     /// Whether what is typed is the PIN of a YubiKey.
@@ -178,10 +236,17 @@ impl State {
 
     fn submit(&mut self) {
         if self.pin_is_complete() {
-            self.outcome = Some(Outcome::Pin(std::mem::replace(
-                &mut self.pin,
-                Zeroizing::new(String::new()),
-            )));
+            let pin = std::mem::replace(&mut self.pin, Zeroizing::new(String::new()));
+            self.outcome = Some(match &self.renaming {
+                Some(renaming) if renaming.open => Outcome::PinAndNames(
+                    pin,
+                    Names {
+                        device: alias::clean(&renaming.names.device),
+                        key: alias::clean(&renaming.names.key),
+                    },
+                ),
+                _ => Outcome::Pin(pin),
+            });
         }
     }
 
@@ -195,8 +260,9 @@ impl State {
 
     /// The keyboard works on the dialog as a whole: there is one field, and
     /// the two buttons of a question are told apart by `focus` alone.
-    /// `answerable` tells whether Enter is taken for an answer yet.
-    fn keys(&mut self, kind: Kind, events: &[Event], answerable: bool) {
+    /// `answerable` tells whether Enter is taken for an answer yet,
+    /// `at_an_alias` that what is typed goes to an alias and not to the PIN.
+    fn keys(&mut self, kind: Kind, events: &[Event], answerable: bool, at_an_alias: bool) {
         for event in events {
             match event {
                 Event::Key {
@@ -234,12 +300,12 @@ impl State {
                     (false, _) => self.enter_held = false,
                 },
                 _ if kind != Kind::Pin => {}
-                Event::Text(text) | Event::Paste(text) => self.type_text(text),
+                Event::Text(text) | Event::Paste(text) if !at_an_alias => self.type_text(text),
                 Event::Key {
                     key: Key::Backspace,
                     pressed: true,
                     ..
-                } => {
+                } if !at_an_alias => {
                     self.pin.pop();
                 }
                 Event::Key {
@@ -266,7 +332,10 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
         ui.ctx()
             .request_repaint_after(Duration::from_secs_f64(answer_wait));
     }
-    ui.input(|input| state.keys(view.kind, &input.events, answerable));
+    let at_an_alias = ui
+        .memory(|memory| memory.focused())
+        .is_some_and(|focused| [alias_device_id(), alias_key_id()].contains(&focused));
+    ui.input(|input| state.keys(view.kind, &input.events, answerable, at_an_alias));
     if view.kind == Kind::Confirm {
         // The dialog has taken these keys itself. Left in, they would press
         // the button in focus once more, with no regard for the wait.
@@ -302,7 +371,11 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                     true => texts.pin_hint,
                     false => "",
                 };
-                pin_field(ui, state, hint);
+                pin_field(ui, state, hint, !at_an_alias);
+                if let Some(renaming) = state.renaming.as_mut().filter(|renaming| renaming.open) {
+                    ui.add_space(GAP);
+                    alias_fields(ui, renaming, texts);
+                }
                 ui.add_space(GAP);
             }
             // A row of its own height: a layout left to itself takes all
@@ -331,6 +404,18 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                 let cancel = ui.button(texts.cancel);
                 if cancel.clicked() {
                     state.outcome = Some(Outcome::Cancelled);
+                }
+                if let Some(renaming) = state.renaming.as_mut().filter(|_| view.kind == Kind::Pin) {
+                    // At the left edge, away from the buttons that answer.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if ui
+                            .link(alias_link(texts.alias_link, renaming.open))
+                            .clicked()
+                        {
+                            renaming.open = !renaming.open;
+                            renaming.opened_now = renaming.open;
+                        }
+                    });
                 }
                 if let Some(allow) = allow {
                     // The button that Enter presses is drawn as the one in
@@ -541,29 +626,131 @@ fn text_block(ui: &mut egui::Ui, view: &View) {
     }
 }
 
-/// The PIN as dots, with a caret that shows where typing goes.
-fn pin_field(ui: &mut egui::Ui, state: &State, hint: &str) {
-    let focused = ui.visuals().selection.stroke;
+/// The text of the link that opens the fields for the aliases and closes
+/// them, with an arrow after it that says which of the two a click does. The arrow comes from the monospace font: the font of
+/// the buttons has none.
+fn alias_link(text: &str, open: bool) -> egui::text::LayoutJob {
+    let part = |font| egui::TextFormat {
+        font_id: font,
+        color: egui::Color32::PLACEHOLDER,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(text, 0.0, part(egui::FontId::proportional(BUTTON_FONT)));
+    let arrow = match open {
+        true => " ←",
+        false => " →",
+    };
+    job.append(arrow, 0.0, part(egui::FontId::monospace(BUTTON_FONT)));
+    job
+}
+
+fn alias_device_id() -> egui::Id {
+    egui::Id::unique("alias of the device")
+}
+
+fn alias_key_id() -> egui::Id {
+    egui::Id::unique("alias of the key")
+}
+
+/// The two fields for the aliases in one row, each with its name in front
+/// and drawn as the field of the PIN is. A field without an alias shows the
+/// name that is used instead, dimmed, until something is typed into it.
+fn alias_fields(ui: &mut egui::Ui, renaming: &mut Renaming, texts: &Texts) {
+    let opened_now = std::mem::take(&mut renaming.opened_now);
+    let Renaming {
+        names, defaults, ..
+    } = renaming;
+    let fields = [
+        (
+            texts.alias_device,
+            alias_device_id(),
+            &mut names.device,
+            &defaults.device,
+        ),
+        (
+            texts.alias_key,
+            alias_key_id(),
+            &mut names.key,
+            &defaults.key,
+        ),
+    ];
+    ui.columns(2, |columns| {
+        for (at, (ui, (name, id, alias, default))) in columns.iter_mut().zip(fields).enumerate() {
+            // A row as high as the field, so that the name is level with
+            // the middle of it.
+            let frame = egui::Frame::group(ui.style());
+            let row = Vec2::new(
+                ui.available_width(),
+                PIN_HEIGHT + frame.inner_margin.sum().y,
+            );
+            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                let font = egui::FontId::proportional(ALIAS_NAME_FONT);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(name.to_string(), font.clone(), egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x;
+                let label = ui.add_sized(
+                    Vec2::new(width, row.y),
+                    egui::Label::new(RichText::new(name).font(font)),
+                );
+                let focused = ui.memory(|memory| memory.has_focus(id));
+                let stroke = match focused {
+                    true => ui.visuals().selection.stroke,
+                    false => ui.visuals().widgets.noninteractive.bg_stroke,
+                };
+                // The frame of the PIN field, margins and all.
+                let frame = frame.stroke(stroke);
+                let field = ui
+                    .add(
+                        egui::TextEdit::singleline(alias)
+                            .id(id)
+                            .frame(frame)
+                            .margin(frame.inner_margin)
+                            .font(egui::FontId::proportional(PIN_FONT))
+                            .hint_text(RichText::new(default.as_str()).size(PIN_FONT).weak())
+                            .char_limit(ALIAS_MAX)
+                            .min_size(Vec2::new(0.0, PIN_HEIGHT))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                if at == 0 && opened_now {
+                    field.request_focus();
+                }
+            });
+        }
+    });
+}
+
+/// The PIN as dots, with a caret that shows where typing goes. `active`:
+/// typing goes here and not to another field.
+fn pin_field(ui: &mut egui::Ui, state: &State, hint: &str, active: bool) {
+    let stroke = match active {
+        true => ui.visuals().selection.stroke,
+        false => ui.visuals().widgets.noninteractive.bg_stroke,
+    };
     egui::Frame::group(ui.style())
-        .stroke(focused)
+        .stroke(stroke)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 if !state.pin.is_empty() {
                     let dots = PIN_DOT.repeat(state.pin.chars().count());
-                    ui.label(RichText::new(dots).monospace().size(18.0));
+                    ui.label(RichText::new(dots).monospace().size(PIN_FONT));
                 }
-                let (caret, _) = ui.allocate_exact_size(Vec2::new(2.0, 22.0), egui::Sense::hover());
+                let (caret, _) =
+                    ui.allocate_exact_size(Vec2::new(2.0, PIN_HEIGHT), egui::Sense::hover());
                 let shown = ui.input(|input| {
                     ((input.time / CARET_BLINK.as_secs_f64()) as u64).is_multiple_of(2)
                 });
-                if shown {
+                if shown && active {
                     ui.painter()
                         .rect_filled(caret, 0.0, ui.visuals().text_color());
                 }
                 if state.pin.is_empty() {
-                    ui.label(RichText::new(hint).size(18.0).weak());
+                    ui.label(RichText::new(hint).size(PIN_FONT).weak());
                 }
             });
         });
@@ -635,6 +822,8 @@ struct App {
     /// Whoever started the dialog; without it the dialog has no purpose.
     parent: u32,
     resize_requests: u32,
+    /// The size the dialog asked for at the last frame.
+    wanted: Vec2,
     result: Arc<Mutex<Option<Outcome>>>,
 }
 
@@ -642,6 +831,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let wanted = fit(draw(ui, &self.view, &mut self.state));
+        if wanted != self.wanted {
+            // The dialog itself has changed, by showing the fields for the
+            // aliases: that is a new size to ask for, as many times.
+            self.wanted = wanted;
+            self.resize_requests = 0;
+        }
         // The window was created with the measured size. Should the real
         // layout differ, or the window system have chosen otherwise, ask
         // again: a request made before the window is settled can get lost.
@@ -700,6 +895,7 @@ pub fn run(title: &str, view: View, state: State) -> Result<Outcome, String> {
         state,
         parent: std::os::unix::process::parent_id(),
         resize_requests: 0,
+        wanted: Vec2::ZERO,
         result: result.clone(),
     };
     eframe::run_native(

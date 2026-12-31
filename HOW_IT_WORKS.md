@@ -24,7 +24,7 @@ This is what happens when you run `ssh db` and your key is on the YubiKey.
 The dialog for that login:
 
 ```
-Touch the key to allow the signature.
+Touch the key YubiKey #12345678 to sign.
 About 15 s to touch. After "Cancel" the key stays busy until that time runs out.
 
 Mark:  🐢 🍌 🔑
@@ -123,7 +123,7 @@ contains the host key. What the relaying host only claims is not shown.
   reset. No other program can use the key between the two, and the verified
   PIN does not stay on the card.
 - **The right device only.** The PIN is sent only to the device whose serial
-  number it was typed for.
+  number it was typed for. With several YubiKeys each has a PIN of its own.
 - **The PIN in memory.** The PIN stays in the agent's memory for
   `pin_cache_ttl`, eight hours by default. Then it is wiped, whether or not
   anything asks for it. The time counts from when you typed the PIN, and it

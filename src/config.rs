@@ -18,6 +18,9 @@ pub struct Config {
     pub socket: Option<PathBuf>,
     /// Use the YubiKey with this serial number; required when several are connected.
     pub serial: Option<u32>,
+    /// Use the YubiKeys with these serial numbers. With neither `serial` nor
+    /// `serials`: every YubiKey that is connected.
+    pub serials: Vec<u32>,
     /// PIV slots to offer, as hex numbers such as "9a". Default: every slot with a certificate.
     pub slots: Option<Vec<String>>,
     /// How long the PIN stays in memory: seconds, a span such as "8h", or
@@ -171,6 +174,12 @@ impl Config {
             .collect()
     }
 
+    /// The file the aliases of the keys are kept in. The agent writes it,
+    /// unlike the configuration file, which it only reads.
+    pub fn aliases_file() -> PathBuf {
+        platform::home_dir().join(".config/yubihelper/aliases.toml")
+    }
+
     pub fn ssh_config(&self) -> Vec<PathBuf> {
         self.hosts
             .ssh_config
@@ -190,6 +199,25 @@ fn expand_home(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_yubikeys_are_listed_by_their_serial_numbers() {
+        let config: Config = toml::from_str("serials = [12345678, 87654321]").unwrap();
+        assert_eq!(config.serials, [12345678, 87654321]);
+        assert_eq!(config.serial, None);
+        // Without the key every connected YubiKey is used.
+        let config: Config = toml::from_str("").unwrap();
+        assert!(config.serials.is_empty());
+    }
+
+    #[test]
+    fn aliases_are_kept_next_to_the_configuration_in_a_file_of_their_own() {
+        let file = Config::aliases_file();
+        assert!(
+            file.ends_with(".config/yubihelper/aliases.toml"),
+            "{file:?}"
+        );
+    }
 
     #[test]
     fn empty_file_gives_defaults() {
