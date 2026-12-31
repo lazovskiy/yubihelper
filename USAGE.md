@@ -104,7 +104,8 @@ yubihelper remembers the PIN so that you type it once. It forgets the PIN:
 | When | Why |
 |---|---|
 | `pin_cache_ttl` is over (eight hours unless you change it) | The time is counted from when you typed the PIN, and it runs while the computer sleeps. |
-| You pull the YubiKey out | A key that was away must prove again that you are the one who holds it. |
+| You pull a YubiKey out | A key that was away must prove again that you are the one who holds it. With several YubiKeys plugged in, pulling one out forgets the PIN of all of them. |
+| The YubiKey refuses the PIN | Only the PIN of that YubiKey is forgotten. |
 | The agent loses the PC/SC service (`pcscd` stopped or was restarted) | While the service is away, the agent cannot see whether the key was pulled out. |
 | You lock the screen (Linux) | Whoever comes to a locked computer is not known to be you. |
 | The computer goes to sleep (Linux) | The same. |
@@ -594,6 +595,107 @@ that agent.
   seen asking. yubihelper asks as well, with the red line. Set `confirm` to
   `"forwarded"` or `"never"` to keep only the question of that agent.
 
+## Several YubiKeys
+
+yubihelper works with every YubiKey that is plugged in. `ssh-add -l` lists
+the keys of all of them:
+
+```console
+$ ssh-add -l
+384 SHA256:g2x0o/z6I1yb... YubiKey #12345678 PIV 9a (ECDSA)
+256 SHA256:Ul1BomkQ9pYc... YubiKey #12345678 PIV 9c (ECDSA)
+384 SHA256:9fPq0xUeXw3r... YubiKey #87654321 PIV 9a (ECDSA)
+```
+
+- A signature is made on the YubiKey that has the key. When the key needs a
+  touch, that YubiKey is the one that blinks.
+- Each YubiKey has a PIN of its own. yubihelper asks for it when a key of
+  that YubiKey is used for the first time, and says in the dialog which
+  YubiKey it is.
+- The same key on two YubiKeys, a main one and a spare, is listed once. The
+  signature is made on the YubiKey with the smaller serial number.
+
+To use only some of the YubiKeys, name them in the configuration:
+
+```toml
+serials = [12345678, 87654321]
+```
+
+`serial = 12345678` still works and means the same as a list of one.
+
+## Aliases: short names for a YubiKey and its keys
+
+`YubiKey #12345678 PIV 9a` is hard to remember, and with two YubiKeys it is
+hard to tell which one a dialog is about. You can give a short name to a
+YubiKey and to each key on it. A key is in a slot, so the second name is the
+alias of the slot.
+
+With the YubiKey called `work` and the key in slot `9a` called `prod`:
+
+```console
+$ ssh-add -l
+384 SHA256:g2x0o/z6I1yb... work: prod (ECDSA)
+256 SHA256:Ul1BomkQ9pYc... work PIV 9c (ECDSA)
+```
+
+```text
+Key:   work: prod (SHA256:g2x0o/z6I1yb...)
+```
+
+| What has an alias | How the key is shown |
+|---|---|
+| The YubiKey and the slot | `work: prod` |
+| The YubiKey only | `work PIV 9a` |
+| The slot only | `YubiKey #12345678: prod` |
+| Nothing | `YubiKey #12345678 PIV 9a` |
+
+### Set or change an alias
+
+You do it in the PIN dialog:
+
+1. Click "Set alias →" at the bottom left. Two fields appear side by side,
+   "Device alias" and "Slot alias". A field shows the alias the key has now.
+   A field without an alias shows, in a dimmer colour, the name that is used
+   instead, for example `YubiKey #12345678` and `PIV 9a`. That name goes
+   away when you start to type: it is not an alias and is not saved.
+   The link now reads "Set alias ←"; a click on it hides the fields, and the
+   aliases stay as they were.
+2. Type the aliases. Tab goes from one field to the other.
+3. Click the PIN field to go back to the PIN, type the PIN and press Enter.
+   You can also type the PIN first and the aliases after it.
+
+The aliases are saved when the YubiKey accepts the PIN. With a wrong PIN
+nothing is saved; the dialog comes again with what you typed. An empty field
+takes the alias away.
+
+- An alias is one line of at most 24 characters.
+- The PIN dialog appears only when yubihelper does not remember the PIN. To
+  get it now, run `ssh-add -D` and use the key.
+- The PIN dialog shows the serial number after an alias of the device:
+  `Enter the PIN of the key work: prod (YubiKey #12345678).`
+- The touch dialog names the device to touch and not the slot:
+  `Touch the key work (YubiKey #12345678) to sign.`
+- A dialog of your own (`pin = "pinentry"`) has no fields for aliases. Edit
+  the file instead.
+
+### The file
+
+The aliases are kept in `~/.config/yubihelper/aliases.toml`. yubihelper
+writes this file; it never writes to `config.toml`.
+
+```toml
+[yubikey.12345678]
+name = "work"
+
+[yubikey.12345678.keys]
+9a = "prod"
+9c = "personal"
+```
+
+You can edit the file by hand. The agent reads it when it starts, so restart
+the agent after that. Comments in the file are lost the next time an alias
+is saved from the dialog.
+
 ## Certificates
 
 An SSH user certificate is a file that an authority issues for your public
@@ -788,7 +890,8 @@ The file is `~/.config/yubihelper/config.toml`. Every key is optional.
 
 ```toml
 socket = "~/.yubihelper/agent.sock"
-serial = 12345678        # which YubiKey, when several are connected
+serial = 12345678        # use this YubiKey only; default: every YubiKey that is plugged in
+serials = [12345678, 87654321]  # the same for several YubiKeys
 slots = ["9a"]           # the keys to offer; default: every slot that has a certificate
 pin_cache_ttl = "8h"     # counted from when the PIN was typed: seconds, a span, or "forever" (until exit, `ssh-add -D`, or the YubiKey is pulled out); default "8h"; 0: ask every time
 

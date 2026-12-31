@@ -81,6 +81,7 @@ machine.
 | `tests/certificates.rs` | Has `ssh-keygen` issue certificates for the key of a software token. It checks which of them the agent offers, and logs in to a throwaway `sshd` that trusts the authority and no key. It also sends the agent a login with a certificate that is out of date, the way a client does that asks no server first, and checks what the user is told. |
 | `tests/session.rs` | Starts a `dbus-daemon` of its own and takes the name of logind on it. It checks which signals of logind make the agent forget the PIN. Linux only. |
 | `tests/install.rs` | Starts the real binary as `yubihelper install` in a home directory of its own, with a stand-in for `systemctl` that keeps which units are turned on. |
+| `src/alias.rs` | Aliases of a YubiKey and its keys: how a key is shown, and the file they are kept in, written to a temporary directory. |
 | `src/sshconfig.rs` | Reads `ssh_config` files written for the test. One test asks the real `ssh -G` about the same file and checks that both give a host the same name. |
 | `src/token/watch.rs` | Checks, for a series of looks at the card readers, which of them mean that a card may have left. The PC/SC service itself is not part of the test. |
 | `src/token/card.rs` | Checks the commands sent to the card, byte by byte, against a scripted card. |

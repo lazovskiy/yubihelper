@@ -262,10 +262,18 @@ impl Text {
 
 /// The text of the dialog shown while the key waits for a touch.
 pub fn render(details: &Details) -> Text {
+    render_touch(details, None)
+}
+
+/// The text of the touch dialog of a key on `device`. What is touched is
+/// the device, so the first line names the device and not the key in it.
+/// Without `device` it names the key.
+pub fn render_touch(details: &Details, device: Option<&str>) -> Text {
     let texts = details.lang.texts();
     let secs = details.touch_timeout.as_secs_f64().round().to_string();
+    let key = untrusted(device.unwrap_or(&details.key), MAX_NAME_LEN);
     let mut lines = vec![
-        texts.touch_heading.to_string(),
+        fill(texts.touch_heading, &[("key", &key)]),
         // The key cannot be told to stop waiting, so the time it takes is
         // worth knowing before pressing the button.
         fill(texts.touch_timeout, &[("secs", &secs)]),
@@ -678,7 +686,7 @@ mod tests {
         }));
         assert_eq!(
             text.body,
-            "Коснись ключа, чтобы разрешить подпись.\n\
+            "Коснись ключа YubiKey #1 PIV 9a для подписи.\n\
              На касание около 14 с. После «Отмены» ключ занят, пока это время не выйдет.\n\
              \n\
              Кто:  ssh db (pid 20)\n\
@@ -995,13 +1003,54 @@ mod tests {
         }
     }
 
+    /// With two YubiKeys plugged in, the first line says which to touch:
+    /// the device, whatever the key in it is called.
+    #[test]
+    fn touch_dialog_names_the_device_to_touch() {
+        let details = Details {
+            key: "yk1: ssh-key".to_string(),
+            ..in_language(Lang::En)
+        };
+        let text = render_touch(&details, Some("yk1 (YubiKey #40777423)"));
+        assert_eq!(
+            text.body.lines().next(),
+            Some("Touch the key yk1 (YubiKey #40777423) to sign.")
+        );
+        // The rest is what the dialog says without the device, and it
+        // still names the key.
+        let rest = |body: &str| body.split_once('\n').unwrap().1.to_string();
+        assert_eq!(rest(&text.body), rest(&render(&details).body));
+        assert!(text.body.contains("Key:   yk1: ssh-key ("), "{}", text.body);
+    }
+
+    #[test]
+    fn name_of_the_device_cannot_add_lines_to_the_dialog() {
+        let plain = render_touch(&in_language(Lang::En), Some("yk1"));
+        let text = render_touch(&in_language(Lang::En), Some("yk1\nWhere: elsewhere"));
+        assert_eq!(text.body.lines().count(), plain.body.lines().count());
+    }
+
+    /// A token that has no name for its device: the first line names the key.
+    #[test]
+    fn touch_dialog_names_the_key_by_its_aliases() {
+        let details = Details {
+            key: "yk1: ssh-key".to_string(),
+            ..in_language(Lang::En)
+        };
+        let text = render(&details);
+        assert_eq!(
+            text.body.lines().next(),
+            Some("Touch the key yk1: ssh-key to sign.")
+        );
+    }
+
     #[test]
     fn dialog_is_in_english_when_asked_to_be() {
         let text = render(&in_language(Lang::En));
         assert_eq!(text.title, "YubiKey: touch the key");
         assert_eq!(text.lang, Lang::En);
         let lines: Vec<&str> = text.body.lines().collect();
-        assert_eq!(lines[0], "Touch the key to allow the signature.");
+        assert_eq!(lines[0], "Touch the key YubiKey #1 PIV 9a to sign.");
         assert_eq!(
             lines[1],
             "About 14 s to touch. After \"Cancel\" the key stays busy until that time runs out."
@@ -1024,7 +1073,10 @@ mod tests {
         let text = render(&in_language(Lang::Fi));
         assert_eq!(text.title, "YubiKey: kosketa avainta");
         let lines: Vec<&str> = text.body.lines().collect();
-        assert_eq!(lines[0], "Kosketa avainta salliaksesi allekirjoituksen.");
+        assert_eq!(
+            lines[0],
+            "Kosketa avainta YubiKey #1 PIV 9a allekirjoittaaksesi."
+        );
         assert_eq!(lines[3], "Merkki: 🐢 🍌 🔑");
         assert!(lines[4].starts_with("Kuka:   "), "{}", lines[4]);
         let rest = lines

@@ -1,11 +1,14 @@
 //! The PIV applet of a YubiKey as a [`Token`].
 //!
-//! The device is opened for every operation. The PIN check and the signature
+//! Several YubiKeys may be connected: the keys of all of them are offered,
+//! and a signature is made on the one that has the key.
+//!
+//! A device is opened for every operation. The PIN check and the signature
 //! are one PC/SC transaction that ends with a card reset, so a verified PIN is
 //! never there for other programs to use.
 
 use crate::i18n::{Lang, fill};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, Signature};
@@ -16,7 +19,8 @@ use yubikey::{PinPolicy, Serial, TouchPolicy as PivTouchPolicy, YubiKey};
 
 use super::card::{self, CardError};
 use super::encoding::{self, rsa_modulus_len};
-use super::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use super::{Attendant, KeyInfo, PinAsk, Stage, Token, TokenError, TouchPolicy};
+use crate::alias::{Aliases, Names};
 use crate::locked;
 use crate::pin::PinCache;
 
@@ -52,6 +56,8 @@ pub fn slot_name(slot: SlotId) -> String {
 /// A key found in a slot.
 #[derive(Clone, Debug)]
 pub struct SlotKey {
+    /// The serial number of the device the key is on.
+    pub serial: u32,
     pub slot: SlotId,
     pub algorithm: AlgorithmId,
     pub key: KeyData,
@@ -67,14 +73,17 @@ struct Inventory {
 }
 
 pub struct PivToken {
-    serial: Option<Serial>,
+    /// The devices to use; `None`: every YubiKey that is connected.
+    allowed: Option<Vec<Serial>>,
     slots: Vec<SlotId>,
     pins: PinCache,
+    aliases: Arc<Aliases>,
     /// The language of what the user is told about the PIN.
     lang: Lang,
     /// Held for the whole duration of any device access.
     device: Mutex<()>,
-    inventory: Mutex<Option<Inventory>>,
+    /// The devices seen when they were last looked at, `None` before that.
+    inventory: Mutex<Option<Vec<Inventory>>>,
 }
 
 impl PivToken {
@@ -91,9 +100,10 @@ impl PivToken {
             None => usable_slots(),
         };
         Ok(Self {
-            serial: serial.map(Serial),
+            allowed: serial.map(|serial| vec![Serial(serial)]),
             slots,
             pins,
+            aliases: Arc::new(Aliases::in_memory()),
             lang: Lang::default(),
             device: Mutex::new(()),
             inventory: Mutex::new(None),
@@ -106,39 +116,92 @@ impl PivToken {
         self
     }
 
-    fn open(&self) -> Result<YubiKey, TokenError> {
-        open(self.serial)
+    /// Uses these devices and no other. An empty list: whatever the
+    /// constructor was told.
+    pub fn with_devices(mut self, serials: &[u32]) -> Self {
+        if !serials.is_empty() {
+            let mut allowed = self.allowed.take().unwrap_or_default();
+            allowed.extend(serials.iter().copied().map(Serial));
+            self.allowed = Some(allowed);
+        }
+        self
     }
 
-    fn inventory(&self) -> MutexGuard<'_, Option<Inventory>> {
+    /// Calls the keys by these aliases, and keeps there the ones the user
+    /// types with the PIN.
+    pub fn with_aliases(mut self, aliases: Arc<Aliases>) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    fn open_all(&self) -> Result<Vec<YubiKey>, TokenError> {
+        open_all(self.allowed.as_deref())
+    }
+
+    fn inventory(&self) -> MutexGuard<'_, Option<Vec<Inventory>>> {
         locked(&self.inventory)
     }
 
-    /// Returns the keys of the connected device, reading the slots only when
-    /// the device changed since the last call.
-    fn refresh(&self, yubikey: &mut YubiKey) -> Vec<SlotKey> {
+    /// Returns the keys of the connected devices, reading the slots only of
+    /// a device that was not there at the last call.
+    fn refresh(&self, yubikeys: &mut [YubiKey]) -> Vec<SlotKey> {
         let mut inventory = self.inventory();
-        match &*inventory {
-            Some(known) if known.serial == yubikey.serial() => known.keys.clone(),
-            _ => {
-                let keys = read_slots(yubikey, &self.slots);
-                *inventory = Some(Inventory {
-                    serial: yubikey.serial(),
-                    keys: keys.clone(),
-                });
-                keys
-            }
+        let mut known = inventory.take().unwrap_or_default();
+        let mut present = Vec::new();
+        for yubikey in yubikeys {
+            let serial = yubikey.serial();
+            let seen = known.iter().position(|device| device.serial == serial);
+            present.push(match seen {
+                Some(at) => known.swap_remove(at),
+                None => Inventory {
+                    serial,
+                    keys: read_slots(yubikey, &self.slots),
+                },
+            });
+        }
+        let keys = present
+            .iter()
+            .flat_map(|device| device.keys.iter().cloned())
+            .collect();
+        *inventory = Some(present);
+        without_repeats(keys)
+    }
+
+    /// Slot keys of the connected devices, for diagnostics.
+    pub fn slot_keys(&self) -> Result<Vec<SlotKey>, TokenError> {
+        let _device = locked(&self.device);
+        let mut yubikeys = self.open_all()?;
+        let keys = self.refresh(&mut yubikeys);
+        release_all(yubikeys);
+        Ok(keys)
+    }
+
+    /// Gives the key in `slot` of `device` the aliases the user typed with
+    /// a PIN that the device has taken.
+    fn save_names(&self, device: u32, slot: &str, names: Option<Names>) {
+        if let Some(names) = names
+            && let Err(e) = self.aliases.set(device, slot, &names)
+        {
+            log::warn!("the aliases are kept until the agent exits only: {e}");
         }
     }
 
-    /// Slot keys of the connected device, for diagnostics.
-    pub fn slot_keys(&self) -> Result<Vec<SlotKey>, TokenError> {
-        let _device = locked(&self.device);
-        let mut yubikey = self.open()?;
-        let keys = self.refresh(&mut yubikey);
-        release(yubikey, false);
-        Ok(keys)
+    fn label(&self, key: &SlotKey) -> String {
+        self.aliases.label(key.serial, &slot_name(key.slot))
     }
+}
+
+/// The keys to offer out of the keys of every device, in their order. A key
+/// that is on two devices, a main one and its spare, is offered once: from
+/// the device that comes first.
+fn without_repeats(keys: Vec<SlotKey>) -> Vec<SlotKey> {
+    let mut offered: Vec<SlotKey> = Vec::new();
+    for key in keys {
+        if !offered.iter().any(|other| other.key == key.key) {
+            offered.push(key);
+        }
+    }
+    offered
 }
 
 impl Token for PivToken {
@@ -149,7 +212,14 @@ impl Token for PivToken {
             // behind a touch. If nothing is in memory yet, the device is
             // being read for the first time, which is quick: wait for it.
             Err(TryLockError::WouldBlock) => {
-                let known = self.inventory().as_ref().map(|known| known.keys.clone());
+                let known = self.inventory().as_ref().map(|known| {
+                    without_repeats(
+                        known
+                            .iter()
+                            .flat_map(|device| device.keys.iter().cloned())
+                            .collect(),
+                    )
+                });
                 match known {
                     Some(keys) => keys,
                     None => {
@@ -167,11 +237,19 @@ impl Token for PivToken {
         Ok(keys
             .into_iter()
             .map(|k| KeyInfo {
+                comment: self.label(&k),
                 key: k.key,
-                comment: k.comment,
                 touch: k.touch,
             })
             .collect())
+    }
+
+    fn device_name(&self, key: &KeyData) -> Option<String> {
+        let inventory = self.inventory();
+        let keys = inventory.as_ref()?.iter().flat_map(|device| &device.keys);
+        // The first device that has the key: the one that signs with it.
+        let serial = keys.into_iter().find(|known| &known.key == key)?.serial;
+        Some(self.aliases.device_label_with_serial(serial))
     }
 
     fn sign(
@@ -207,24 +285,35 @@ impl PivToken {
     ) -> Result<Signature, TokenError> {
         // The slots are read through the device library; the PIN and the
         // signature go through `card`, which keeps them in one transaction.
-        let mut yubikey = self.open()?;
-        let keys = self.refresh(&mut yubikey);
-        let reader = yubikey.name().to_owned();
-        let device = yubikey.serial().0;
-        release(yubikey, false);
+        let mut yubikeys = self.open_all()?;
+        let keys = self.refresh(&mut yubikeys);
+        let readers: Vec<(u32, String)> = yubikeys
+            .iter()
+            .map(|yubikey| (yubikey.serial().0, yubikey.name().to_owned()))
+            .collect();
+        release_all(yubikeys);
 
         let slot_key = keys
             .into_iter()
             .find(|k| &k.key == key)
             .ok_or(TokenError::UnknownKey)?;
+        let device = slot_key.serial;
+        let reader = readers
+            .into_iter()
+            .find_map(|(serial, reader)| (serial == device).then_some(reader))
+            .ok_or(TokenError::UnknownKey)?;
+        let slot = slot_name(slot_key.slot);
         let input = encoding::sign_input(key, data, flags)?;
         let needs_pin = slot_key.pin_policy != Some(PinPolicy::Never);
         let texts = self.lang.texts();
         let description = fill(
             texts.pin_request,
-            &[("key", &slot_key.comment), ("device", &device.to_string())],
+            &[("key", &self.aliases.label_with_device(device, &slot))],
         );
         let mut error: Option<String> = None;
+        // The aliases typed with the PIN: kept once the device has taken
+        // that PIN, shown again for another try when it has not.
+        let mut typed_names = None;
         for _ in 0..MAX_PIN_PROMPTS {
             // A PIN typed now is not to be remembered if the user tells
             // the agent to forget the PIN before the key has answered.
@@ -232,7 +321,19 @@ impl PivToken {
             let pin = match needs_pin {
                 true => Some(match self.pins.get(device) {
                     Some(pin) => (pin, true),
-                    None => (attendant.pin(&description, error.as_deref())?, false),
+                    None => {
+                        let answer = attendant.pin_with_names(&PinAsk {
+                            request: &description,
+                            error: error.as_deref(),
+                            names: typed_names
+                                .as_ref()
+                                .unwrap_or(&self.aliases.of(device, &slot)),
+                            defaults: &Aliases::defaults(device, &slot),
+                            renaming: typed_names.is_some(),
+                        })?;
+                        typed_names = answer.names.or(typed_names);
+                        (answer.pin, false)
+                    }
                 }),
                 false => None,
             };
@@ -241,6 +342,7 @@ impl PivToken {
             if pin.is_some() && !attendant.proceed(Stage::Pin) {
                 return Err(TokenError::Abandoned);
             }
+            let typed = pin.as_ref().is_some_and(|(_, cached)| !cached);
             let outcome = card::sign_on_reader(
                 &reader,
                 &card::Request {
@@ -250,20 +352,32 @@ impl PivToken {
                     slot: slot_key.slot.into(),
                     input: &input,
                 },
-                &mut || attendant.proceed(Stage::Touch),
+                &mut || {
+                    // The card asks this once it has taken the PIN, before
+                    // it waits for the touch. The aliases typed with that
+                    // PIN are saved now, so that the touch dialog of this
+                    // very request shows them.
+                    if typed {
+                        self.save_names(device, &slot, typed_names.take());
+                    }
+                    attendant.proceed(Stage::Touch)
+                },
             );
             let cached = pin.as_ref().is_some_and(|(_, cached)| *cached);
             if let (true, Some((pin, false))) = (outcome.pin_accepted, &pin) {
                 // Only a typed PIN starts the clock, so that the time to
                 // live counts from when the user entered it.
                 self.pins.store_from(typed_in, device, pin);
+                // Not saved yet when the request was given up before the
+                // touch.
+                self.save_names(device, &slot, typed_names.take());
             }
             match outcome.result {
                 Ok(raw) => return encoding::ssh_signature(key, flags, &raw),
                 Err(CardError::WrongPin { tries }) => {
                     // A rejected PIN is never sent again by itself: every
                     // further attempt is typed by the user.
-                    self.pins.clear();
+                    self.pins.forget_device(device);
                     log::warn!(
                         "wrong PIN ({}), {tries} tries left",
                         if cached { "remembered" } else { "entered" }
@@ -271,7 +385,7 @@ impl PivToken {
                     error = Some(fill(texts.pin_wrong, &[("tries", &tries.to_string())]));
                 }
                 Err(CardError::PinBlocked) => {
-                    self.pins.clear();
+                    self.pins.forget_device(device);
                     return Err(TokenError::Device("the PIN is blocked".into()));
                 }
                 Err(CardError::NotTouched) => return Err(TokenError::NotTouched),
@@ -283,10 +397,10 @@ impl PivToken {
     }
 
     fn read_keys(&self) -> Vec<SlotKey> {
-        match self.open() {
-            Ok(mut yubikey) => {
-                let keys = self.refresh(&mut yubikey);
-                release(yubikey, false);
+        match self.open_all() {
+            Ok(mut yubikeys) => {
+                let keys = self.refresh(&mut yubikeys);
+                release_all(yubikeys);
                 keys
             }
             Err(e) => {
@@ -300,6 +414,56 @@ impl PivToken {
 
 /// What tells a YubiKey from other PC/SC readers by name.
 const READER_NAME_MARK: &str = "yubikey";
+
+/// Opens every connected YubiKey, or those of them that are `allowed`, in
+/// the order of their serial numbers.
+///
+/// Only readers named as YubiKeys are touched: a built-in card slot or
+/// somebody else's token is none of this program's business.
+pub fn open_all(allowed: Option<&[Serial]>) -> Result<Vec<YubiKey>, TokenError> {
+    let mut context =
+        Context::open().map_err(|e| device_error("connecting to the PC/SC service", e))?;
+    let readers = context
+        .iter()
+        .map_err(|e| device_error("listing PC/SC readers", e))?;
+    let mut found = Vec::new();
+    let mut failure = None;
+    for reader in readers {
+        if !reader.name().to_lowercase().contains(READER_NAME_MARK) {
+            continue;
+        }
+        match reader.open() {
+            Ok(yubikey) if allowed.is_none_or(|allowed| allowed.contains(&yubikey.serial())) => {
+                found.push(yubikey);
+            }
+            Ok(other) => release(other, false),
+            Err(e) => failure = Some(e),
+        }
+    }
+    found.sort_by_key(|yubikey| yubikey.serial().0);
+    match (found.is_empty(), failure) {
+        (false, _) => Ok(found),
+        (true, Some(e)) => Err(device_error("opening the YubiKey", e)),
+        (true, None) => Err(TokenError::Device(match allowed {
+            Some([serial]) => format!("YubiKey #{serial} is not connected"),
+            Some(serials) => format!(
+                "none of the YubiKeys {} is connected",
+                serials
+                    .iter()
+                    .map(|serial| format!("#{serial}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => "no YubiKey is connected".into(),
+        })),
+    }
+}
+
+fn release_all(yubikeys: Vec<YubiKey>) {
+    yubikeys
+        .into_iter()
+        .for_each(|yubikey| release(yubikey, false));
+}
 
 /// Opens the YubiKey with the given serial number, or the only one connected.
 ///
@@ -406,6 +570,7 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
             );
         }
         keys.push(SlotKey {
+            serial: serial.0,
             slot,
             algorithm,
             key,
@@ -440,6 +605,74 @@ fn algorithm_of(key: &KeyData) -> Result<AlgorithmId, TokenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slot_key(serial: u32, slot: SlotId, key: u8) -> SlotKey {
+        SlotKey {
+            serial,
+            slot,
+            algorithm: AlgorithmId::EccP256,
+            key: KeyData::Ed25519(ssh_key::public::Ed25519PublicKey([key; 32])),
+            comment: String::new(),
+            pin_policy: None,
+            touch: TouchPolicy::Unknown,
+        }
+    }
+
+    #[test]
+    fn keys_of_every_device_are_offered_in_the_order_of_the_devices() {
+        let offered = without_repeats(vec![
+            slot_key(1111, SlotId::Authentication, 1),
+            slot_key(1111, SlotId::Signature, 2),
+            slot_key(2222, SlotId::Authentication, 3),
+        ]);
+        let seen: Vec<(u32, String)> = offered
+            .iter()
+            .map(|key| (key.serial, slot_name(key.slot)))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1111, "9a".to_string()),
+                (1111, "9c".to_string()),
+                (2222, "9a".to_string())
+            ]
+        );
+    }
+
+    /// The same key on a main device and on its spare is one key to the
+    /// client, and the signature is made on the device that comes first.
+    #[test]
+    fn key_that_two_devices_have_is_offered_once_from_the_first() {
+        let offered = without_repeats(vec![
+            slot_key(1111, SlotId::Authentication, 1),
+            slot_key(2222, SlotId::Signature, 1),
+            slot_key(2222, SlotId::Authentication, 2),
+        ]);
+        let seen: Vec<(u32, String)> = offered
+            .iter()
+            .map(|key| (key.serial, slot_name(key.slot)))
+            .collect();
+        assert_eq!(seen, [(1111, "9a".to_string()), (2222, "9a".to_string())]);
+    }
+
+    #[test]
+    fn devices_named_one_by_one_and_as_a_list_are_all_used() {
+        let token = |serial| PivToken::new(serial, None, PinCache::new(None)).unwrap();
+        assert_eq!(token(None).allowed, None);
+        assert_eq!(token(None).with_devices(&[]).allowed, None);
+        assert_eq!(
+            token(Some(1)).with_devices(&[]).allowed,
+            Some(vec![Serial(1)])
+        );
+        assert_eq!(
+            token(None).with_devices(&[2, 3]).allowed,
+            Some(vec![Serial(2), Serial(3)])
+        );
+        assert_eq!(
+            token(Some(1)).with_devices(&[2]).allowed,
+            Some(vec![Serial(1), Serial(2)])
+        );
+    }
 
     #[test]
     fn slots_are_parsed_as_hex() {

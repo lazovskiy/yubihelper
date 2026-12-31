@@ -40,6 +40,11 @@ struct SoftToken {
     asks_for_pin: AtomicBool,
     /// PINs the token was given.
     pins: std::sync::Mutex<Vec<String>>,
+    /// What the key is called.
+    name: std::sync::Mutex<String>,
+    /// What the key is called once it has taken a PIN: the user gave it
+    /// aliases in the PIN dialog.
+    renamed_with_the_pin: std::sync::Mutex<Option<String>>,
     busy: AtomicBool,
     overlaps: AtomicUsize,
     signatures: AtomicUsize,
@@ -49,7 +54,7 @@ impl Token for SoftToken {
     fn keys(&self) -> Result<Vec<KeyInfo>, TokenError> {
         Ok(vec![KeyInfo {
             key: self.key.public_key().key_data().clone(),
-            comment: KEY_COMMENT.to_string(),
+            comment: self.name.lock().unwrap().clone(),
             touch: self.touch,
         }])
     }
@@ -72,6 +77,9 @@ impl Token for SoftToken {
                 self.busy.store(false, Ordering::SeqCst);
             })?;
             self.pins.lock().unwrap().push(pin.to_string());
+            if let Some(name) = self.renamed_with_the_pin.lock().unwrap().clone() {
+                *self.name.lock().unwrap() = name;
+            }
         }
         let pin_accepted = self.pin_wait.is_zero() || {
             std::thread::sleep(self.pin_wait);
@@ -154,6 +162,8 @@ impl Harness {
             never_touched: AtomicBool::new(false),
             asks_for_pin: AtomicBool::new(false),
             pins: std::sync::Mutex::new(Vec::new()),
+            name: std::sync::Mutex::new(KEY_COMMENT.to_string()),
+            renamed_with_the_pin: std::sync::Mutex::new(None),
             busy: AtomicBool::new(false),
             overlaps: AtomicUsize::new(0),
             signatures: AtomicUsize::new(0),
@@ -1728,6 +1738,47 @@ async fn pin_dialog_says_what_the_pin_is_for_and_its_answer_reaches_the_key() {
     assert!(!text.contains("Коснись ключа"), "{text}");
     // The touch dialog comes after the PIN, not together with it.
     assert_eq!(harness.dialogs().len(), 1);
+}
+
+/// Aliases typed in the PIN dialog are in the touch dialog that follows it,
+/// not only in the dialogs of later requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn touch_dialog_after_the_pin_shows_the_name_the_key_got_with_it() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    *harness.token.renamed_with_the_pin.lock().unwrap() = Some("work: prod".to_string());
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("letter"))
+        .await
+        .expect("signing succeeds");
+
+    // The PIN was asked for the key under the name it had then.
+    let pin_dialogs = pin_dialogs(&harness);
+    assert_eq!(pin_dialogs.len(), 1);
+    assert!(
+        pin_dialogs[0].1.contains(&format!("Ключ: {KEY_COMMENT}")),
+        "{}",
+        pin_dialogs[0].1
+    );
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1);
+    let text = &dialogs[0].1;
+    assert!(
+        text.starts_with("Коснись ключа work: prod для подписи.\n"),
+        "{text}"
+    );
+    assert!(text.contains("Ключ: work: prod ("), "{text}");
+    assert!(!text.contains(KEY_COMMENT), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

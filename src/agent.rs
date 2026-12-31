@@ -41,7 +41,7 @@ use crate::prompt::{self, Details, Dialog, Host, Target};
 use crate::request::{self, Bind, HostIdentity, HostKey, Purpose};
 use crate::sshconfig::SshConfig;
 use crate::tags::{self, Marks};
-use crate::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use crate::token::{Attendant, KeyInfo, PinAnswer, PinAsk, Stage, Token, TokenError, TouchPolicy};
 use crate::upstream::{Confirm, Link, Upstream};
 use crate::usercert::{self, UserCertificate};
 use crate::wire::{self, Identity, MAX_MESSAGE_LEN};
@@ -164,6 +164,15 @@ impl Attendant for Attending {
         let text = prompt::render_pin(&self.details, request, error);
         let abandoned = &self.abandoned;
         self.pin.ask(&text, &|| abandoned.is_cancelled())
+    }
+
+    fn pin_with_names(&mut self, ask: &PinAsk<'_>) -> Result<PinAnswer, TokenError> {
+        let text = prompt::render_pin(&self.details, ask.request, ask.error);
+        let abandoned = &self.abandoned;
+        self.pin
+            .ask_with_names(&text, ask.names, ask.defaults, ask.renaming, &|| {
+                abandoned.is_cancelled()
+            })
     }
 }
 
@@ -906,7 +915,8 @@ impl Agent {
                 &request.data,
             )
             .await;
-        let text = prompt::render(&details);
+        let device = self.token.device_name(&info.key);
+        let text = prompt::render_touch(&details, device.as_deref());
         log::info!("signature requested: {}", prompt::summary(&details));
         log::debug!("the dialog of that request:\n{}", text.body);
         // Before the device is reserved: a request that is refused for
@@ -952,6 +962,22 @@ impl Agent {
                 }
                 Some(()) = touch_rx.recv(), if touch_started.is_none() => {
                     touch_started = Some(Instant::now());
+                    // The PIN dialog of this very request may have given
+                    // the key new aliases: the touch dialog shows those.
+                    let name = self.keys().await.ok().and_then(|keys| {
+                        keys.into_iter()
+                            .find(|known| known.key == info.key)
+                            .map(|known| known.comment)
+                    });
+                    let device_now = self.token.device_name(&info.key);
+                    let name = name.unwrap_or_else(|| details.key.clone());
+                    if name != details.key || device_now != device {
+                        let renamed = Details {
+                            key: name,
+                            ..details.clone()
+                        };
+                        dialog.text = prompt::render_touch(&renamed, device_now.as_deref());
+                    }
                     dialog.key_waits(info.touch, self.settings.touch_delay);
                 }
                 end = dialog.ended() => break match end {
@@ -1320,7 +1346,7 @@ enum DialogEnd {
 struct TouchDialog<'a> {
     /// `None` when the user wants no dialog.
     command: Option<&'a Dialog>,
-    text: &'a prompt::Text,
+    text: prompt::Text,
     /// A dialog that cannot be shown ends the request, see [`Refuse::NoDialog`].
     required: bool,
     show_at: Option<tokio::time::Instant>,
@@ -1330,10 +1356,10 @@ struct TouchDialog<'a> {
 }
 
 impl<'a> TouchDialog<'a> {
-    fn new(command: Option<&'a Dialog>, text: &'a prompt::Text, required: bool) -> Self {
+    fn new(command: Option<&'a Dialog>, text: &prompt::Text, required: bool) -> Self {
         Self {
             command,
-            text,
+            text: text.clone(),
             required,
             show_at: None,
             shown: None,
@@ -1392,7 +1418,7 @@ impl<'a> TouchDialog<'a> {
                 self.show_at = None;
                 self.attempts += 1;
                 if let Some(command) = self.command {
-                    match command.spawn(self.text) {
+                    match command.spawn(&self.text) {
                         Ok(child) => self.shown = Some((child, Instant::now())),
                         Err(e) => {
                             if self.not_shown(&format!("it did not start: {e}")) {

@@ -32,6 +32,10 @@ button. It cannot touch your key.
   Russian and Finnish.
 - **It starts like `ssh-agent`.** `eval $(yubihelper agent)`, with the
   options you know: `-a`, `-D`, `-k`, `-t`. Starting it twice does no harm.
+- **Several YubiKeys, with names you choose.** Every YubiKey that is plugged
+  in is used, each with a PIN of its own. In the PIN dialog you can give a
+  YubiKey and each of its keys a short alias, and see `work: prod` instead
+  of `YubiKey #12345678 PIV 9a`.
 - **It is careful with the PIN.** The PIN goes only to the key you typed it
   for. It is wiped from memory after eight hours, and as soon as you pull the
   YubiKey out. On Linux it is also wiped when you lock the screen or the

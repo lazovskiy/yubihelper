@@ -8,6 +8,7 @@
 //! one lists them after its own and passes the requests on.
 
 pub mod agent;
+pub mod alias;
 pub mod askpass;
 pub mod config;
 pub mod daemon;

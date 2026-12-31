@@ -12,6 +12,7 @@ use ssh_key::PublicKey;
 use tokio::signal::unix::{SignalKind, signal};
 
 use yubihelper::agent::{self, Agent, Files, Settings};
+use yubihelper::alias::{Aliases, Names};
 use yubihelper::askpass;
 use yubihelper::config::{Config, PinDialog};
 use yubihelper::daemon::{self, Fork, Shell};
@@ -235,11 +236,12 @@ fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {
         Some(life) => life.ttl(),
         None => config.pin_cache_ttl(),
     };
-    Ok(PivToken::new(
-        config.serial,
-        config.slots.as_deref(),
-        PinCache::new(ttl),
-    )?)
+    let aliases = Aliases::load(&Config::aliases_file());
+    Ok(
+        PivToken::new(config.serial, config.slots.as_deref(), PinCache::new(ttl))?
+            .with_devices(&config.serials)
+            .with_aliases(Arc::new(aliases)),
+    )
 }
 
 fn print_keys(config: &Config) -> anyhow::Result<()> {
@@ -271,7 +273,22 @@ fn show_dialog(kind: DialogKind) -> i32 {
         // by hand goes by its own environment.
         lang: Lang::from_locale(&text("YKH_LANG")).unwrap_or_else(Lang::from_env),
     };
-    run_dialog(kind, dialog, ui::State::default())
+    // The agent offers aliases only with the PIN of a key of a YubiKey.
+    let state = match (kind, text("YKH_ALIASES").as_str()) {
+        (DialogKind::Pin, "1") => ui::State::with_names(
+            Names {
+                device: text("YKH_ALIAS_DEVICE"),
+                key: text("YKH_ALIAS_KEY"),
+            },
+            text("YKH_ALIAS_OPEN") == "1",
+        )
+        .with_defaults(Names {
+            device: text("YKH_ALIAS_DEVICE_DEFAULT"),
+            key: text("YKH_ALIAS_KEY_DEFAULT"),
+        }),
+        _ => ui::State::default(),
+    };
+    run_dialog(kind, dialog, state)
 }
 
 /// Asks the user what another agent asks through its askpass, which this
@@ -350,13 +367,27 @@ fn run_dialog(kind: DialogKind, dialog: prompt::Text, state: ui::State) -> i32 {
         // The only way to this status: a dialog that failed, was killed or
         // was closed does not end with it.
         Ok(ui::Outcome::Allowed) => 0,
-        Ok(ui::Outcome::Pin(pin)) => {
-            // Straight to the pipe: nothing keeps a copy in a buffer.
+        Ok(outcome @ (ui::Outcome::Pin(_) | ui::Outcome::PinAndNames(..))) => {
+            let (pin, names) = match outcome {
+                ui::Outcome::PinAndNames(pin, names) => (pin, Some(names)),
+                ui::Outcome::Pin(pin) => (pin, None),
+                _ => unreachable!("matched above"),
+            };
+            // Straight to the pipe: nothing keeps a copy in a buffer. The
+            // aliases, when there are any, follow the PIN on two lines.
             let written = std::io::stdout()
                 .as_fd()
                 .try_clone_to_owned()
                 .map(std::fs::File::from)
-                .and_then(|mut out| out.write_all(pin.as_bytes()));
+                .and_then(|mut out| {
+                    out.write_all(pin.as_bytes())?;
+                    match names {
+                        Some(names) => {
+                            out.write_all(format!("\n{}\n{}", names.device, names.key).as_bytes())
+                        }
+                        None => Ok(()),
+                    }
+                });
             if written.is_ok() { 0 } else { FAILED }
         }
         // For the touch dialog leaving is all there is to say.
