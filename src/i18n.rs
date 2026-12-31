@@ -100,6 +100,11 @@ pub struct Texts {
     pub confirm_heading: &'static str,
     /// `{secs}`.
     pub touch_timeout: &'static str,
+    /// What the built-in dialog shows in place of `touch_timeout` while it
+    /// counts the time down. `{secs}`.
+    pub touch_left: &'static str,
+    /// The same when the time is up.
+    pub touch_over: &'static str,
     /// Starts a line that must stand out.
     pub warning: &'static str,
     /// Starts a line about the request as a whole that must not be read
@@ -138,6 +143,12 @@ pub struct Texts {
     pub host_unsigned: &'static str,
     /// Before the hosts behind a jump host.
     pub onward: &'static str,
+    /// `{repo}`.
+    pub git_fetch: &'static str,
+    /// `{repo}`.
+    pub git_push: &'static str,
+    /// `{repo}`.
+    pub git_archive: &'static str,
     pub what: &'static str,
     /// `{ns}`.
     pub what_signature: &'static str,
@@ -187,7 +198,7 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 61] {
+    pub fn all(&self) -> [&'static str; 66] {
         [
             self.title_touch,
             self.title_pin,
@@ -195,6 +206,8 @@ impl Texts {
             self.touch_heading,
             self.confirm_heading,
             self.touch_timeout,
+            self.touch_left,
+            self.touch_over,
             self.warning,
             self.alert,
             self.title_askpass,
@@ -219,6 +232,9 @@ impl Texts {
             self.session_mismatch,
             self.host_unsigned,
             self.onward,
+            self.git_fetch,
+            self.git_push,
+            self.git_archive,
             self.what,
             self.what_signature,
             self.what_other,
@@ -261,6 +277,8 @@ static EN: Texts = Texts {
     touch_heading: "Touch the key {key} to sign.",
     confirm_heading: "Allow use of key {key}?",
     touch_timeout: "About {secs} s to touch. After \"Cancel\" the key stays busy until that time runs out.",
+    touch_left: "{secs} s left to touch. After \"Cancel\" the key stays busy until that time runs out.",
+    touch_over: "The time to touch has run out.",
     warning: "WARNING",
     alert: "DANGER",
     title_askpass: "SSH agent: a question",
@@ -285,6 +303,9 @@ static EN: Texts = Texts {
     session_mismatch: "the client announced a session other than the one it signs",
     host_unsigned: "the host is named by the client, the signature itself does not have it",
     onward: "then on to: ",
+    git_fetch: "git: fetch from {repo}",
+    git_push: "git: push to {repo}",
+    git_archive: "git: archive of {repo}",
     what: "What:  ",
     what_signature: "signature of data, namespace \"{ns}\"",
     what_other: "signature of arbitrary data, {len} bytes",
@@ -325,6 +346,8 @@ static RU: Texts = Texts {
     touch_heading: "Коснись ключа {key} для подписи.",
     confirm_heading: "Разрешить использовать ключ {key}?",
     touch_timeout: "На касание около {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
+    touch_left: "На касание осталось {secs} с. После «Отмены» ключ занят, пока это время не выйдет.",
+    touch_over: "Время на касание вышло.",
     warning: "ВНИМАНИЕ",
     alert: "ОПАСНО",
     title_askpass: "SSH-агент: вопрос",
@@ -349,6 +372,9 @@ static RU: Texts = Texts {
     session_mismatch: "клиент заявил другую сессию, чем подписывает",
     host_unsigned: "хост назван клиентом, в самой подписи его нет",
     onward: "дальше: ",
+    git_fetch: "git: fetch из {repo}",
+    git_push: "git: push в {repo}",
+    git_archive: "git: archive из {repo}",
     what: "Что:  ",
     what_signature: "подпись данных, namespace «{ns}»",
     what_other: "подпись произвольных данных, {len} байт",
@@ -389,6 +415,8 @@ static FI: Texts = Texts {
     touch_heading: "Kosketa avainta {key} allekirjoittaaksesi.",
     confirm_heading: "Sallitaanko avaimen {key} käyttö?",
     touch_timeout: "Kosketukseen on aikaa noin {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
+    touch_left: "Kosketukseen on aikaa jäljellä {secs} s. Peruutuksen jälkeen avain on varattu, kunnes aika kuluu umpeen.",
+    touch_over: "Kosketusaika on kulunut umpeen.",
     warning: "VAROITUS",
     alert: "VAARA",
     title_askpass: "SSH-agentti: kysymys",
@@ -413,6 +441,9 @@ static FI: Texts = Texts {
     session_mismatch: "asiakas ilmoitti eri istunnon kuin sen, jota se allekirjoittaa",
     host_unsigned: "palvelimen ilmoitti asiakas, itse allekirjoituksessa sitä ei ole",
     onward: "sieltä edelleen: ",
+    git_fetch: "git: fetch kohteesta {repo}",
+    git_push: "git: push kohteeseen {repo}",
+    git_archive: "git: archive kohteesta {repo}",
     what: "Mitä:   ",
     what_signature: "tietojen allekirjoitus, namespace \"{ns}\"",
     what_other: "mielivaltaisten tietojen allekirjoitus, {len} tavua",

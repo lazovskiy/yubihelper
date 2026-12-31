@@ -11,9 +11,10 @@ use eframe::egui::{self, Align, Event, Key, Layout, RichText, Vec2, ViewportComm
 use zeroize::Zeroizing;
 
 use crate::alias::{self, ALIAS_MAX, Names};
-use crate::i18n::{Lang, Texts};
+use crate::i18n::{Lang, Texts, fill};
 use crate::locked;
 use crate::platform;
+use crate::prompt;
 
 /// Greatest width of the dialog content; longer lines wrap. The longest of
 /// the usual lines, the warning about a host key with its fingerprint, fits
@@ -49,6 +50,11 @@ const MAX_HEIGHT: f32 = 700.0;
 /// How many times a window of the wrong size is asked to change it.
 const MAX_RESIZE_REQUESTS: u32 = 20;
 const CARET_BLINK: Duration = Duration::from_millis(500);
+/// How often the bar of the touch dialog moves, and how thick it is. Once
+/// in a frame of a usual screen: the bar is some six hundred points long
+/// and loses forty of them in a second, so anything slower shows as steps.
+const COUNTDOWN_TICK: Duration = Duration::from_millis(16);
+const COUNTDOWN_HEIGHT: f32 = 3.0;
 /// How long a dialog that asks a question is on screen before it takes a
 /// yes, in seconds. The dialog comes up by itself, in the middle of whatever
 /// the user is doing: a key or a click that was on its way to another
@@ -133,6 +139,25 @@ struct Renaming {
     opened_now: bool,
 }
 
+/// The wait of the key for a touch, counted down by the touch dialog.
+struct Countdown {
+    /// The whole wait and what was left of it when the dialog started, in
+    /// seconds.
+    total: f64,
+    left: f64,
+    /// When the dialog was drawn for the first time, on the clock of the
+    /// window.
+    since: Option<f64>,
+}
+
+impl Countdown {
+    /// The seconds left at `now`, never below zero.
+    fn left_at(&mut self, now: f64) -> f64 {
+        let since = *self.since.get_or_insert(now);
+        (self.left - (now - since)).max(0.0)
+    }
+}
+
 /// The button of a question that Enter presses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -155,6 +180,8 @@ pub struct State {
     length: (usize, usize),
     /// `None`: the dialog offers no aliases.
     renaming: Option<Renaming>,
+    /// `None`: the dialog counts nothing down.
+    countdown: Option<Countdown>,
     pub outcome: Option<Outcome>,
 }
 
@@ -169,6 +196,7 @@ impl Default for State {
             enter_held: false,
             length: (PIN_MIN, PIN_MAX),
             renaming: None,
+            countdown: None,
             outcome: None,
         }
     }
@@ -216,6 +244,56 @@ impl State {
             };
         }
         self
+    }
+
+    /// The state of a touch dialog that counts down the time the key waits:
+    /// `total` is the whole wait, `left` what is left of it when the dialog
+    /// starts.
+    pub fn counting(total: Duration, left: Duration) -> Self {
+        Self {
+            countdown: Some(Countdown {
+                total: total.as_secs_f64(),
+                left: left.min(total).as_secs_f64(),
+                since: None,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// The view to work out the size of the window from: `view` with the
+    /// line that is counted down as long as it ever gets, so that the
+    /// window does not change its size as the seconds go. `None`: the
+    /// dialog counts nothing down, and `view` is that view.
+    fn view_to_size(&self, view: &View) -> Option<View> {
+        let countdown = self.countdown.as_ref()?;
+        if view.kind != Kind::Touch || countdown.total <= 0.0 {
+            return None;
+        }
+        let texts = view.lang.texts();
+        let fixed = prompt::touch_time_line(view.lang, Duration::from_secs_f64(countdown.total));
+        // The most digits the number has is at the start.
+        let longest = [
+            fixed.clone(),
+            fill(
+                texts.touch_left,
+                &[("secs", &countdown.total.ceil().to_string())],
+            ),
+            texts.touch_over.to_string(),
+        ]
+        .into_iter()
+        .max_by_key(|line| line.chars().count())?;
+        let body: Vec<&str> = view
+            .body
+            .lines()
+            .map(|line| match line == fixed {
+                true => longest.as_str(),
+                false => line,
+            })
+            .collect();
+        Some(View {
+            body: body.join("\n"),
+            ..view.clone()
+        })
     }
 
     /// Whether what is typed is the PIN of a YubiKey.
@@ -355,6 +433,27 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
     let window = ui.max_rect();
     let texts = view.lang.texts();
     let title = title_bar(ui, view, state);
+    // The time the key still waits, and the line of the text that says it.
+    let now = ui.input(|input| input.time);
+    let countdown = state
+        .countdown
+        .as_mut()
+        .filter(|countdown| view.kind == Kind::Touch && countdown.total > 0.0)
+        .map(|countdown| (countdown.left_at(now), countdown.total));
+    let live_line = countdown.map(|(left, total)| {
+        let fixed = prompt::touch_time_line(view.lang, Duration::from_secs_f64(total));
+        let live = match left > 0.0 {
+            true => fill(texts.touch_left, &[("secs", &left.ceil().to_string())]),
+            false => texts.touch_over.to_string(),
+        };
+        (fixed, live)
+    });
+    if let Some((left, total)) = countdown {
+        countdown_bar(ui, window, title, (left / total) as f32);
+        if left > 0.0 {
+            ui.ctx().request_repaint_after(COUNTDOWN_TICK);
+        }
+    }
     let background = egui::Frame::central_panel(ui.style());
     let controls = egui::Panel::bottom("controls")
         .resizable(false)
@@ -448,7 +547,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    text_block(ui, view);
+                    text_block(ui, view, live_line.as_ref());
                 })
         });
     // Without a frame of the window system nothing else marks the edge.
@@ -459,8 +558,12 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
             ui.scope_id().with("border"),
         ))
         .rect_stroke(window, 0.0, border, egui::StrokeKind::Inside);
+    let width = match state.view_to_size(view) {
+        Some(view) => wanted_width(ui, &view),
+        None => wanted_width(ui, view),
+    };
     Vec2::new(
-        wanted_width(ui, view),
+        width,
         title + MARGIN + text.inner.content_size.y + GAP + controls.response.rect.height(),
     )
 }
@@ -593,8 +696,38 @@ fn is_alert(line: &str) -> bool {
         .any(|lang| line.starts_with(lang.texts().alert))
 }
 
-fn text_block(ui: &mut egui::Ui, view: &View) {
-    let mut lines = view.body.lines();
+/// A bar along the lower edge of the title bar, as wide as the share of
+/// the wait of the key that is left. It is painted over the window and
+/// takes no room in it.
+fn countdown_bar(ui: &egui::Ui, window: egui::Rect, title: f32, share: f32) {
+    let bottom = window.top() + title;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(window.left(), bottom - COUNTDOWN_HEIGHT),
+        egui::pos2(window.right(), bottom),
+    );
+    let left = egui::Rect::from_min_size(
+        track.min,
+        Vec2::new(track.width() * share.clamp(0.0, 1.0), track.height()),
+    );
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        ui.scope_id().with("countdown"),
+    ));
+    painter.rect_filled(
+        track,
+        0.0,
+        ui.visuals().widgets.noninteractive.bg_stroke.color,
+    );
+    painter.rect_filled(left, 0.0, ui.visuals().selection.stroke.color);
+}
+
+/// The text of the dialog. `live`: a line of the text and what is shown in
+/// its place.
+fn text_block(ui: &mut egui::Ui, view: &View, live: Option<&(String, String)>) {
+    let mut lines = view.body.lines().map(|line| match live {
+        Some((fixed, live)) if line == fixed => live.as_str(),
+        _ => line,
+    });
     if let Some(heading) = lines.next() {
         ui.label(RichText::new(heading).size(HEADING_FONT).strong());
         // As far from what follows as one paragraph is from the next.
@@ -786,6 +919,14 @@ pub fn with_emoji_font(font: Vec<u8>) -> egui::FontDefinitions {
 /// The window is created with this size. Asking for another size later is
 /// not something every window system honours.
 pub fn measure(view: &View, fonts: Option<&egui::FontDefinitions>) -> Vec2 {
+    measure_for(view, fonts, &State::default())
+}
+
+/// The size of the window for `view` when the dialog starts in `state`.
+fn measure_for(view: &View, fonts: Option<&egui::FontDefinitions>, state: &State) -> Vec2 {
+    // What `state` adds to the text is measured as text.
+    let sized = state.view_to_size(view);
+    let view = sized.as_ref().unwrap_or(view);
     let ctx = egui::Context::default();
     if let Some(fonts) = fonts {
         ctx.set_fonts(fonts.clone());
@@ -875,7 +1016,7 @@ pub fn run(title: &str, view: View, state: State) -> Result<Outcome, String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_app_id(APP_ID)
-            .with_inner_size(measure(&view, fonts.as_ref()))
+            .with_inner_size(measure_for(&view, fonts.as_ref(), &state))
             // Where the window system takes the icon from the window: X11
             // and macOS. A Wayland desktop finds it by the application id,
             // through a desktop entry; see `yubihelper desktop-entry`.

@@ -951,6 +951,7 @@ impl Agent {
             &text,
             self.settings.refuse.contains(&Refuse::NoDialog),
         );
+        dialog.timeout = Some(details.touch_timeout);
         let mut touch_started: Option<Instant> = None;
         let reason = loop {
             tokio::select! {
@@ -1353,6 +1354,10 @@ struct TouchDialog<'a> {
     /// The dialog process and when it was started.
     shown: Option<(Child, Instant)>,
     attempts: u32,
+    /// How long the key waits for a touch, for the dialog to count down.
+    timeout: Option<Duration>,
+    /// When the key began to wait.
+    waits_since: Option<Instant>,
 }
 
 impl<'a> TouchDialog<'a> {
@@ -1364,12 +1369,25 @@ impl<'a> TouchDialog<'a> {
             show_at: None,
             shown: None,
             attempts: 0,
+            timeout: None,
+            waits_since: None,
         }
+    }
+
+    /// What is left of the wait of the key at this moment.
+    fn touch_time(&self) -> Option<prompt::TouchTime> {
+        let total = self.timeout?;
+        let waited = self.waits_since?.elapsed();
+        Some(prompt::TouchTime {
+            total,
+            left: total.saturating_sub(waited),
+        })
     }
 
     /// The key has begun to wait for a touch, or may have: `delay` is how
     /// long a key that does not say which is given to answer without one.
     fn key_waits(&mut self, policy: TouchPolicy, delay: Duration) {
+        self.waits_since = Some(Instant::now());
         let now = tokio::time::Instant::now();
         self.show_at = match policy {
             TouchPolicy::Never => None,
@@ -1418,7 +1436,7 @@ impl<'a> TouchDialog<'a> {
                 self.show_at = None;
                 self.attempts += 1;
                 if let Some(command) = self.command {
-                    match command.spawn(&self.text) {
+                    match command.spawn_timed(&self.text, self.touch_time()) {
                         Ok(child) => self.shown = Some((child, Instant::now())),
                         Err(e) => {
                             if self.not_shown(&format!("it did not start: {e}")) {

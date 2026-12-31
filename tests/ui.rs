@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 use yubihelper::alias::Names;
 use yubihelper::i18n::Lang;
 use yubihelper::tags::ALPHABET;
@@ -1390,6 +1391,210 @@ fn fields_of_the_aliases_are_side_by_side() {
     assert_eq!(device.top(), key.top());
     assert_eq!(device.bottom(), key.bottom());
     assert!(device.right() < key.left());
+}
+
+/// A dialog of `kind` that was told the key waits 14 seconds in all and
+/// `left` seconds more. Every frame moves its clock on by `step` seconds.
+fn counting(kind: Kind, left: f32, step: f32) -> (Harness<'static, State>, Rc<Cell<egui::Vec2>>) {
+    let view = view(kind);
+    let asked = Rc::new(Cell::new(egui::Vec2::ZERO));
+    let seen = asked.clone();
+    let harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(step)
+        .build_ui_state(
+            move |ui, state| seen.set(draw(ui, &view, state)),
+            State::counting(Duration::from_secs(14), Duration::from_secs_f32(left)),
+        );
+    (harness, asked)
+}
+
+const FIXED_TIME: &str = "На касание около 14 с.";
+const AFTER_CANCEL: &str = "После «Отмены» ключ занят, пока это время не выйдет.";
+
+fn shows(harness: &Harness<'_, State>, text: &str) -> bool {
+    harness.query_by_label_contains(text).is_some()
+}
+
+/// The whole seconds the dialog says are left, if it says any.
+fn seconds_left(harness: &Harness<'_, State>) -> Option<u32> {
+    (0..=14).find(|secs| shows(harness, &format!("На касание осталось {secs} с.")))
+}
+
+/// With a clock that stands still the dialog says what it was told.
+#[test]
+fn touch_dialog_says_the_time_left_in_the_line_about_the_time() {
+    let (harness, _) = counting(Kind::Touch, 14.0, 0.0);
+    assert!(shows(
+        &harness,
+        &format!("На касание осталось 14 с. {AFTER_CANCEL}")
+    ));
+    assert!(!shows(&harness, FIXED_TIME));
+}
+
+#[test]
+fn touch_dialog_counts_the_seconds_down() {
+    // The harness draws a few frames of its own when it is built.
+    let (mut harness, _) = counting(Kind::Touch, 14.0, 1.0);
+    let at_first = seconds_left(&harness).expect("a number of seconds");
+    assert!((10..=14).contains(&at_first), "{at_first}");
+    harness.step();
+    assert_eq!(seconds_left(&harness), Some(at_first - 1));
+    harness.step();
+    harness.step();
+    assert_eq!(seconds_left(&harness), Some(at_first - 3));
+}
+
+/// A second that has begun is still there: the number goes down once in
+/// two frames of half a second, and the dialog never says zero while the
+/// key waits.
+#[test]
+fn part_of_a_second_is_shown_as_a_whole_one() {
+    let (mut harness, _) = counting(Kind::Touch, 14.0, 0.5);
+    let mut seen = vec![seconds_left(&harness).expect("a number of seconds")];
+    for _ in 0..4 {
+        harness.step();
+        seen.push(seconds_left(&harness).expect("a number of seconds"));
+    }
+    assert_eq!(seen[0] - seen[4], 2, "{seen:?}");
+    assert!(
+        seen.windows(2).all(|pair| pair[0] - pair[1] <= 1),
+        "{seen:?}"
+    );
+
+    let (harness, _) = counting(Kind::Touch, 0.2, 0.0);
+    assert_eq!(seconds_left(&harness), Some(1));
+}
+
+/// The dialog of a key that tells of no touch policy comes up some time
+/// after the key began to wait.
+#[test]
+fn dialog_that_starts_late_counts_from_what_is_left() {
+    let (harness, _) = counting(Kind::Touch, 9.0, 0.0);
+    assert_eq!(seconds_left(&harness), Some(9));
+}
+
+#[test]
+fn dialog_says_when_the_time_to_touch_is_up() {
+    let (mut harness, _) = counting(Kind::Touch, 2.0, 0.25);
+    assert!(seconds_left(&harness).is_some());
+    assert!(!shows(&harness, "Время на касание вышло."));
+    for _ in 0..8 {
+        harness.step();
+    }
+    assert!(shows(&harness, "Время на касание вышло."));
+    assert_eq!(seconds_left(&harness), None);
+    // And stays so.
+    harness.step();
+    assert!(shows(&harness, "Время на касание вышло."));
+}
+
+#[test]
+fn dialog_that_was_told_no_time_shows_its_text_as_it_came() {
+    let mut harness = dialog(Kind::Touch);
+    harness.run();
+    assert!(shows(&harness, &format!("{FIXED_TIME} {AFTER_CANCEL}")));
+    assert!(!shows(&harness, "осталось"));
+}
+
+/// Only the line that says this very time is taken for the line to count
+/// in: a text that says another keeps every line.
+#[test]
+fn text_without_the_line_about_the_time_is_shown_as_it_came() {
+    let view = View {
+        body: TOUCH_BODY.replace("около 14 с", "около 20 с"),
+        ..view(Kind::Touch)
+    };
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::counting(Duration::from_secs(14), Duration::from_secs(14)),
+        );
+    harness.step();
+    assert!(shows(&harness, "На касание около 20 с."));
+    assert!(!shows(&harness, "осталось"));
+}
+
+#[test]
+fn only_the_touch_dialog_counts_down() {
+    for kind in [Kind::Pin, Kind::Confirm] {
+        let (mut harness, _) = counting(kind, 14.0, 1.0);
+        harness.step();
+        harness.step();
+        assert!(!shows(&harness, "осталось 1"), "{kind:?}");
+        assert!(!shows(&harness, "Время на касание вышло."), "{kind:?}");
+    }
+}
+
+/// The bar of the countdown is painted over the title bar and takes no
+/// room, and the window is as wide as the line gets: the dialog asks for
+/// one size all the way down.
+#[test]
+fn countdown_keeps_the_window_at_one_size() {
+    let (mut plain, plain_size) = watched(view(Kind::Touch), [WIDTH, 420.0]);
+    plain.run();
+    let (mut harness, size) = counting(Kind::Touch, 14.0, 1.0);
+    let at_first = size.get();
+    assert_eq!(at_first.y, plain_size.get().y);
+    assert!(at_first.x >= plain_size.get().x);
+    // From two digits to one, and to the line that says the time is up.
+    for _ in 0..16 {
+        harness.step();
+        assert_eq!(size.get(), at_first);
+    }
+    assert!(shows(&harness, "Время на касание вышло."));
+}
+
+/// The longest line of this text is the one that is counted down, and what
+/// is shown in its place is longer: the window is wide enough for that.
+#[test]
+fn window_is_wide_enough_for_the_line_that_counts_down() {
+    let view = View {
+        body: "Коснись ключа.\nНа касание около 14 с. После «Отмены» ключ занят, пока это время не выйдет.".to_string(),
+        mark: None,
+        ..view(Kind::Touch)
+    };
+    let plain = measure(&view, None);
+    let asked = Rc::new(Cell::new(egui::Vec2::ZERO));
+    let seen = asked.clone();
+    let _harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(0.0)
+        .build_ui_state(
+            move |ui, state| seen.set(draw(ui, &view, state)),
+            State::counting(Duration::from_secs(14), Duration::from_secs(14)),
+        );
+    assert!(asked.get().x > plain.x, "{:?} {plain:?}", asked.get());
+}
+
+/// With `YKH_SNAPSHOT_DIR` set, draws the touch dialog in the middle of
+/// its countdown.
+#[test]
+fn draw_countdown_for_inspection() {
+    let Some(dir) = std::env::var_os("YKH_SNAPSHOT_DIR") else {
+        return;
+    };
+    let view = view(Kind::Touch);
+    // Wider than the text as it came: the line that counts is longer.
+    let size = measure(&view, None) + egui::Vec2::new(30.0, 0.0);
+    let mut harness = Harness::builder()
+        .with_size(size + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(0.0)
+        .wgpu()
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::counting(Duration::from_secs(14), Duration::from_secs(9)),
+        );
+    harness.run_steps(4);
+    let image = harness.render().expect("rendering");
+    image
+        .save(std::path::Path::new(&dir).join("touch-countdown.png"))
+        .expect("saving the picture");
 }
 
 /// With `YKH_SNAPSHOT_DIR` set, draws the PIN dialog with the aliases open.

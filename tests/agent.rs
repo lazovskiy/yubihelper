@@ -178,8 +178,10 @@ impl Harness {
             DialogBehaviour::Broken => "exit 3",
         };
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{}/shown.'$$\n{ending}\n",
-            dir.path().display()
+            "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{dir}/shown.'$$\n\
+             printf '%s %s' \"$YKH_TOUCH_TOTAL_MS\" \"$YKH_TOUCH_LEFT_MS\" > '{dir}/time.'$$\n\
+             {ending}\n",
+            dir = dir.path().display()
         );
         std::fs::write(path("dialog"), script).unwrap();
         std::fs::set_permissions(path("dialog"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1738,6 +1740,42 @@ async fn pin_dialog_says_what_the_pin_is_for_and_its_answer_reaches_the_key() {
     assert!(!text.contains("Коснись ключа"), "{text}");
     // The touch dialog comes after the PIN, not together with it.
     assert_eq!(harness.dialogs().len(), 1);
+}
+
+/// The touch dialog is told how long the key waits in all and how much of
+/// that is left, so that it can count the time down.
+#[tokio::test(flavor = "multi_thread")]
+async fn touch_dialog_is_told_how_long_the_key_still_waits() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    run(&mut harness.sign_command("letter"))
+        .await
+        .expect("signing succeeds");
+
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1);
+    let told = std::fs::read_to_string(harness.path(&format!("time.{}", dialogs[0].0))).unwrap();
+    let (total, left) = told.split_once(' ').expect("two numbers");
+    let (total, left): (u64, u64) = (total.parse().unwrap(), left.parse().unwrap());
+    // A key that has not timed out yet is taken to wait fifteen seconds;
+    // the text says the same.
+    assert_eq!(total, 15_000);
+    assert!(
+        dialogs[0].1.contains("На касание около 15 с."),
+        "{}",
+        dialogs[0].1
+    );
+    // The dialog was started as soon as the key began to wait.
+    assert!((10_000..=15_000).contains(&left), "{left}");
 }
 
 /// Aliases typed in the PIN dialog are in the touch dialog that follows it,

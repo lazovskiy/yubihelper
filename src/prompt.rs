@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
-use crate::hosts;
+use crate::hosts::{self, GitService};
 use crate::i18n::{Lang, fill};
 use crate::peer::Process;
 use crate::tags::Mark;
@@ -265,18 +265,53 @@ pub fn render(details: &Details) -> Text {
     render_touch(details, None)
 }
 
+/// The line of the touch dialog that says how long the key waits for the
+/// touch. The built-in dialog finds this very line in its text and counts
+/// the time down in it.
+pub fn touch_time_line(lang: Lang, timeout: Duration) -> String {
+    let secs = timeout.as_secs_f64().round().to_string();
+    fill(lang.texts().touch_timeout, &[("secs", &secs)])
+}
+
+/// How long the key waits for the touch, for a dialog that counts it down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchTime {
+    /// The whole wait, as near as the agent knows it.
+    pub total: Duration,
+    /// What is left of it when the dialog starts.
+    pub left: Duration,
+}
+
+impl TouchTime {
+    const TOTAL: &'static str = "YKH_TOUCH_TOTAL_MS";
+    const LEFT: &'static str = "YKH_TOUCH_LEFT_MS";
+
+    /// What the agent told this dialog process, if it told anything.
+    pub fn from_env() -> Option<Self> {
+        let millis = |name| {
+            let value = std::env::var(name).ok()?.parse().ok()?;
+            Some(Duration::from_millis(value))
+        };
+        let total: Duration = millis(Self::TOTAL)?;
+        let left: Duration = millis(Self::LEFT)?;
+        (!total.is_zero()).then_some(Self {
+            total,
+            left: left.min(total),
+        })
+    }
+}
+
 /// The text of the touch dialog of a key on `device`. What is touched is
 /// the device, so the first line names the device and not the key in it.
 /// Without `device` it names the key.
 pub fn render_touch(details: &Details, device: Option<&str>) -> Text {
     let texts = details.lang.texts();
-    let secs = details.touch_timeout.as_secs_f64().round().to_string();
     let key = untrusted(device.unwrap_or(&details.key), MAX_NAME_LEN);
     let mut lines = vec![
         fill(texts.touch_heading, &[("key", &key)]),
         // The key cannot be told to stop waiting, so the time it takes is
         // worth knowing before pressing the button.
-        fill(texts.touch_timeout, &[("secs", &secs)]),
+        touch_time_line(details.lang, details.touch_timeout),
         String::new(),
     ];
     lines.extend(facts(details));
@@ -577,6 +612,17 @@ fn facts(details: &Details) -> Vec<String> {
             if !onward.is_empty() {
                 lines.push(format!("{indent}{}{}", texts.onward, onward.join(" → ")));
             }
+            // What Git does there, by the command the client gives the
+            // server. The words of the client again.
+            if let Some(git) = hosts::git_request(&details.chain) {
+                let text = match git.service {
+                    GitService::Fetch => texts.git_fetch,
+                    GitService::Push => texts.git_push,
+                    GitService::Archive => texts.git_archive,
+                };
+                let repo = untrusted(&git.repository, MAX_COMMAND_LEN);
+                lines.push(format!("{indent}{}", fill(text, &[("repo", &repo)])));
+            }
         }
         Target::Signature { namespace } => {
             let namespace = untrusted(namespace, MAX_NAME_LEN);
@@ -632,11 +678,29 @@ impl Dialog {
 
     /// Starts the dialog. Dropping the returned child closes it.
     pub fn spawn(&self, text: &Text) -> std::io::Result<Child> {
+        self.spawn_timed(text, None)
+    }
+
+    /// Starts the touch dialog and tells it how long the key still waits:
+    /// `YKH_TOUCH_TOTAL_MS` is the whole wait, `YKH_TOUCH_LEFT_MS` what is
+    /// left of it now. The text says the whole wait as well, for a dialog
+    /// that reads neither.
+    pub fn spawn_timed(&self, text: &Text, time: Option<TouchTime>) -> std::io::Result<Child> {
         let substitute = |arg: &String| {
             arg.replace("{title}", &text.title)
                 .replace("{text}", &text.body)
         };
-        Command::new(&self.command[0])
+        let mut command = Command::new(&self.command[0]);
+        // Whatever the agent itself was started with is not for the dialog.
+        command
+            .env_remove(TouchTime::TOTAL)
+            .env_remove(TouchTime::LEFT);
+        if let Some(time) = time {
+            command
+                .env(TouchTime::TOTAL, time.total.as_millis().to_string())
+                .env(TouchTime::LEFT, time.left.as_millis().to_string());
+        }
+        command
             .args(self.command[1..].iter().map(substitute))
             .env("YKH_TITLE", &text.title)
             .env("YKH_TEXT", &text.body)
@@ -1562,6 +1626,97 @@ mod tests {
             &["alice"],
         ));
         assert_eq!(line.lines().count(), 1, "{line}");
+    }
+
+    #[test]
+    fn line_about_the_time_is_the_one_the_touch_dialog_has() {
+        for lang in Lang::ALL {
+            let details = in_language(lang);
+            let body = render(&details).body;
+            assert_eq!(
+                body.lines().nth(1),
+                Some(touch_time_line(lang, details.touch_timeout).as_str())
+            );
+        }
+        assert_eq!(
+            touch_time_line(Lang::En, Duration::from_millis(14_400)),
+            "About 14 s to touch. After \"Cancel\" the key stays busy until that time runs out."
+        );
+    }
+
+    /// A login by an `ssh` that was started with these words.
+    fn login_by(lang: Lang, words: &[&str]) -> Details {
+        let mut details = login_through(lang, &["ssh"]);
+        details.chain[0].cmdline = words.iter().map(|word| word.to_string()).collect();
+        details
+    }
+
+    /// Git gives `ssh` the command for the server as one word.
+    #[test]
+    fn login_of_git_says_what_git_does_and_with_which_repository() {
+        let fetch = ["ssh", "git@a.example.com", "git-upload-pack 'team/app.git'"];
+        let push = [
+            "ssh",
+            "git@a.example.com",
+            "git-receive-pack 'team/app.git'",
+        ];
+        let archive = [
+            "ssh",
+            "git@a.example.com",
+            "git-upload-archive 'team/app.git'",
+        ];
+        let line = |lang, words: &[&str]| {
+            let body = render(&login_by(lang, words)).body;
+            let lines: Vec<&str> = body.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| line.contains("host key SHA256:host"))
+                .expect("the line of the host key");
+            lines[at + 1].to_string()
+        };
+        assert_eq!(
+            line(Lang::En, &fetch),
+            "       git: fetch from team/app.git"
+        );
+        assert_eq!(line(Lang::En, &push), "       git: push to team/app.git");
+        assert_eq!(
+            line(Lang::En, &archive),
+            "       git: archive of team/app.git"
+        );
+        assert_eq!(line(Lang::Ru, &fetch), "      git: fetch из team/app.git");
+        assert_eq!(line(Lang::Ru, &push), "      git: push в team/app.git");
+        assert_eq!(
+            line(Lang::Fi, &push).trim_start(),
+            "git: push kohteeseen team/app.git"
+        );
+    }
+
+    #[test]
+    fn login_that_is_not_of_git_has_no_line_about_git() {
+        for words in [
+            vec!["ssh", "a.example.com"],
+            vec!["ssh", "a.example.com", "ls"],
+        ] {
+            let body = render(&login_by(Lang::En, &words)).body;
+            assert!(!body.contains("git:"), "{body}");
+        }
+    }
+
+    #[test]
+    fn name_of_the_repository_cannot_add_lines_to_the_dialog() {
+        let plain = render(&login_by(
+            Lang::En,
+            &["ssh", "a.example.com", "git-upload-pack 'app.git'"],
+        ));
+        let text = render(&login_by(
+            Lang::En,
+            &[
+                "ssh",
+                "a.example.com",
+                "git-upload-pack 'app.git\nKey:   another'",
+            ],
+        ));
+        assert_eq!(text.body.lines().count(), plain.body.lines().count());
     }
 
     fn login_through(lang: Lang, cmdlines: &[&str]) -> Details {

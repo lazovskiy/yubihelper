@@ -965,6 +965,11 @@ dialog is then the only notice you get.
 - `{title}` and `{text}` in its arguments are replaced. The same values are
   in its environment as `YKH_TITLE` and `YKH_TEXT`. The mark is in
   `YKH_MARK`, and the language of the text is in `YKH_LANG`.
+- To count the time down as the built-in dialog does, read two more
+  variables, both in milliseconds. `YKH_TOUCH_TOTAL_MS` is how long the key
+  waits for the touch in all, for example `15000`. `YKH_TOUCH_LEFT_MS` is
+  how much of that is left when your program starts, for example `14900`.
+  The text says the whole time too ("About 15 s to touch").
 - If the program cannot be started, or fails at start twice in a row, the
   request is refused and the log says why. Without `no-dialog` in `refuse`,
   the signature goes on with no dialog instead.

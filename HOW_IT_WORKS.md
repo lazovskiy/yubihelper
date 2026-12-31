@@ -34,6 +34,12 @@ Where: root@db.example.com
 Key:   YubiKey #12345678 PIV 9a (SHA256:Zk3vQ0...)
 ```
 
+The built-in dialog counts the time down. The second line becomes
+"9 s left to touch. ...", and a bar under the title gets shorter. The
+15 seconds are what yubihelper knows about the key, not a promise: when a key
+gives up earlier or later, yubihelper notes the real time for the next
+request.
+
 A request ends in one of three ways: you touch the key, you dismiss the
 dialog, or the client goes away (Ctrl-C in `ssh`). In the last two cases the
 client is refused at once.
@@ -98,6 +104,27 @@ key up in `known_hosts` to find the name.
   This line is read from the command lines of the `ssh` processes, the same
   ones the dialog shows under "Who". No signature confirms it. Trust it as
   much as you trust the "Who" lines.
+- **A login of Git.** `git fetch`, `git pull`, `git clone` and `git push`
+  log in with `ssh` and give the server a command. The dialog says what Git
+  does there and with which repository:
+
+  ```
+  Who:   ssh git@github.com git-receive-pack 'team/app.git' (pid 41210)
+         ← git push origin main (pid 41202)
+         ← bash (pid 40977)
+  Where: git@github.com
+         host key SHA256:Zk3vQ0... is in known_hosts
+         git: push to team/app.git
+  ```
+
+  | Command for the server | Line in the dialog | Which `git` commands |
+  |---|---|---|
+  | `git-upload-pack` | `git: fetch from team/app.git` | `fetch`, `pull`, `clone`, `ls-remote` |
+  | `git-receive-pack` | `git: push to team/app.git` | `push` |
+  | `git-upload-archive` | `git: archive of team/app.git` | `archive --remote` |
+
+  This line is read from the command line of `ssh`, like "then on to". No
+  signature confirms it.
 - **A server with a host certificate.** The name comes from the principals
   of the certificate. The certificate must be valid, and its authority must
   be a `@cert-authority` line in `known_hosts`. Only the principals that the
@@ -219,7 +246,8 @@ Two more rules:
   it. "Who" is what the operating system says about the asking process, and
   a process chooses its own command line. "Where" is as good as your
   `known_hosts`, and the alias next to an address is as good as your
-  `ssh_config`. The line "then on to" is the client's own word.
+  `ssh_config`. The lines "then on to" and "git:" are the client's own
+  word.
 - **The PIN is in the agent's memory** while it is remembered, and that
   memory can be swapped out. On Linux other processes of yours cannot read
   it. Root can.
