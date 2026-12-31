@@ -286,6 +286,10 @@ fn show_dialog(kind: DialogKind) -> i32 {
             device: text("YKH_ALIAS_DEVICE_DEFAULT"),
             key: text("YKH_ALIAS_KEY_DEFAULT"),
         }),
+        (DialogKind::Touch, _) => match prompt::TouchTime::from_env() {
+            Some(time) => ui::State::counting(time.total, time.left),
+            None => ui::State::default(),
+        },
         _ => ui::State::default(),
     };
     run_dialog(kind, dialog, state)

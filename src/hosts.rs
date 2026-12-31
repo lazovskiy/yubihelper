@@ -215,6 +215,8 @@ pub struct ClientTarget {
     pub destination: Option<String>,
     /// The host of `-W`: where the server is asked to connect on to.
     pub forward: Option<String>,
+    /// The words of the command to run on the server.
+    pub command: Vec<String>,
 }
 
 /// Options of ssh(1) that take an argument.
@@ -224,13 +226,15 @@ impl ClientTarget {
     /// Reads an `ssh` command line the way ssh does: options, the
     /// destination, then options once more, as in `ssh host -p 2222`. The
     /// first word after the destination that is not an option starts the
-    /// remote command, which is ignored.
+    /// remote command, and nothing in that is an option of `ssh`.
     pub fn from_cmdline(cmdline: &[String]) -> Self {
         let mut target = Self::default();
         let mut args = cmdline.iter().skip(1);
         while let Some(arg) = args.next() {
             let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
                 if target.destination.is_some() {
+                    target.command.push(arg.clone());
+                    target.command.extend(args.cloned());
                     break;
                 }
                 target.set_destination(arg);
@@ -242,6 +246,7 @@ impl ClientTarget {
                 {
                     target.set_destination(destination);
                 }
+                target.command.extend(args.cloned());
                 break;
             }
             // A word may bundle flags; the first one that takes a value ends it.
@@ -389,6 +394,91 @@ pub fn onward(chain: &[Process]) -> Vec<String> {
         }
     }
     path
+}
+
+/// What Git asks of the server it talks to over `ssh`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitService {
+    /// `git-upload-pack`: the server sends. `git fetch`, `pull`, `clone`
+    /// and `ls-remote` all come to this.
+    Fetch,
+    /// `git-receive-pack`: the server takes what `git push` sends.
+    Push,
+    /// `git-upload-archive`: the server sends an archive, for
+    /// `git archive --remote`.
+    Archive,
+}
+
+/// A Git operation the client runs over its connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRequest {
+    pub service: GitService,
+    /// The repository as the server is told of it.
+    pub repository: String,
+}
+
+/// The Git operation that the client at the head of `chain` logs in for.
+///
+/// Git starts `ssh` with the command for the server as its last word:
+/// `ssh git@host "git-upload-pack 'team/app.git'"`. That command is read
+/// here, and only where `ssh` itself takes a remote command from: after
+/// the destination. Nothing signed confirms it, it is as good as the name
+/// of the process that asks.
+pub fn git_request(chain: &[Process]) -> Option<GitRequest> {
+    const SERVICES: [(&str, GitService); 6] = [
+        ("git-upload-pack", GitService::Fetch),
+        ("git upload-pack", GitService::Fetch),
+        ("git-receive-pack", GitService::Push),
+        ("git receive-pack", GitService::Push),
+        ("git-upload-archive", GitService::Archive),
+        ("git upload-archive", GitService::Archive),
+    ];
+    let client = chain.first().filter(|process| process.name == "ssh")?;
+    // The server gets the words joined with spaces and gives them to a
+    // shell, so this is the command as that shell reads it.
+    let command = ClientTarget::from_cmdline(&client.cmdline)
+        .command
+        .join(" ");
+    let command = command.trim_start();
+    let (service, rest) = SERVICES.iter().find_map(|(name, service)| {
+        let rest = command.strip_prefix(name)?;
+        // A whole word: `git-upload-packer` is something else.
+        rest.starts_with(char::is_whitespace)
+            .then_some((*service, rest))
+    })?;
+    let repository = first_shell_word(rest.trim_start())?;
+    (!repository.is_empty()).then_some(GitRequest {
+        service,
+        repository,
+    })
+}
+
+/// The first word of `text` as a POSIX shell reads it, without its quotes.
+/// `None`: a quote is left open.
+fn first_shell_word(text: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => word.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => word.push(chars.next()?),
+                    c => word.push(c),
+                }
+            },
+            '\\' => word.push(chars.next()?),
+            c if c.is_whitespace() => break,
+            c => word.push(c),
+        }
+    }
+    Some(word)
 }
 
 pub(crate) fn with_ports(hosts: &[String], ports: &[String]) -> Vec<String> {
@@ -667,6 +757,128 @@ mod tests {
         let dashes = target("ssh db -- -W elsewhere:22");
         assert_eq!(dashes.hosts, names(&["db"]));
         assert_eq!(dashes.forward, None);
+    }
+
+    /// The chain of one `ssh` that was started with these words.
+    fn started_with(words: &[&str]) -> Vec<Process> {
+        vec![Process {
+            pid: 100,
+            name: words[0].to_string(),
+            cmdline: words.iter().map(|word| word.to_string()).collect(),
+        }]
+    }
+
+    fn git(service: GitService, repository: &str) -> Option<GitRequest> {
+        Some(GitRequest {
+            service,
+            repository: repository.to_string(),
+        })
+    }
+
+    #[test]
+    fn words_after_the_destination_are_the_remote_command() {
+        let client = target("ssh host -p 2222 uname -a");
+        assert_eq!(client.command, ["uname", "-a"]);
+        assert_eq!(client.ports, ["2222"]);
+        assert!(target("ssh host").command.is_empty());
+        assert_eq!(target("ssh -- host ls -l").command, ["ls", "-l"]);
+    }
+
+    /// The command lines Git itself starts `ssh` with.
+    #[test]
+    fn git_operation_is_read_from_the_command_for_the_server() {
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "-o",
+                "SendEnv=GIT_PROTOCOL",
+                "git@github.com",
+                "git-upload-pack 'team/app.git'",
+            ])),
+            git(GitService::Fetch, "team/app.git")
+        );
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "-p",
+                "2222",
+                "git@code.example.com",
+                "git-receive-pack '/srv/git/app.git'",
+            ])),
+            git(GitService::Push, "/srv/git/app.git")
+        );
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "git@code.example.com",
+                "git-upload-archive 'team/app.git'",
+            ])),
+            git(GitService::Archive, "team/app.git")
+        );
+    }
+
+    #[test]
+    fn git_operation_typed_by_hand_is_read_as_the_shell_reads_it() {
+        // Words of their own, no quotes.
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "host",
+                "git-upload-pack",
+                "team/app.git"
+            ])),
+            git(GitService::Fetch, "team/app.git")
+        );
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "host",
+                "git",
+                "receive-pack",
+                "team/app.git"
+            ])),
+            git(GitService::Push, "team/app.git")
+        );
+        // A quote inside a name, as Git writes it.
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "host",
+                r"git-upload-pack 'it'\''s here.git'",
+            ])),
+            git(GitService::Fetch, "it's here.git")
+        );
+        assert_eq!(
+            git_request(&started_with(&[
+                "ssh",
+                "host",
+                r#"git-upload-pack "my app.git""#
+            ])),
+            git(GitService::Fetch, "my app.git")
+        );
+    }
+
+    #[test]
+    fn what_only_looks_like_git_is_not_taken_for_it() {
+        for words in [
+            vec!["ssh", "host"],
+            vec!["ssh", "host", "ls"],
+            // A host of that name.
+            vec!["ssh", "git-upload-pack"],
+            // The value of an option, not the command for the server.
+            vec!["ssh", "-o", "ProxyCommand=git-upload-pack 'x.git'", "host"],
+            vec!["ssh", "host", "echo git-upload-pack 'x.git'"],
+            vec!["ssh", "host", "git-upload-packer 'x.git'"],
+            // No repository, or a quote left open.
+            vec!["ssh", "host", "git-upload-pack"],
+            vec!["ssh", "host", "git-upload-pack ''"],
+            vec!["ssh", "host", "git-upload-pack 'x.git"],
+            // Not `ssh` at all.
+            vec!["git", "host", "git-upload-pack 'x.git'"],
+        ] {
+            assert_eq!(git_request(&started_with(&words)), None, "{words:?}");
+        }
+        assert_eq!(git_request(&[]), None);
     }
 
     fn chain(cmdlines: &[&str]) -> Vec<Process> {
