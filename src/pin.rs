@@ -665,11 +665,14 @@ mod tests {
 
     #[test]
     fn pin_of_one_device_expires_apart_from_the_others() {
-        let cache = PinCache::new(Some(Duration::from_millis(60)));
+        // The waits are long next to what a busy machine adds to a sleep:
+        // at the end the second PIN is half its time to live away from
+        // expiring.
+        let cache = PinCache::new(Some(Duration::from_millis(1000)));
         cache.store(DEVICE, &pin("123456"));
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(700));
         cache.store(2222, &pin("654321"));
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(cache.get(DEVICE).is_none());
         assert!(cache.get(2222).is_some());
     }
