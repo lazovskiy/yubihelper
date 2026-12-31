@@ -109,8 +109,18 @@ impl std::fmt::Debug for Outcome {
     }
 }
 
+/// The button of a question that Enter presses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Cancel,
+    Allow,
+}
+
 pub struct State {
     pin: Zeroizing<String>,
+    /// A question starts on "Cancel": a yes takes Tab and then Enter, a
+    /// lone Enter that was meant for another window refuses.
+    focus: Focus,
     /// When the dialog was drawn for the first time, on the clock of the
     /// window.
     shown_at: Option<f64>,
@@ -128,6 +138,7 @@ impl Default for State {
             // Room for the longest PIN, so that typing never moves the
             // characters to a new buffer and leaves a copy behind.
             pin: Zeroizing::new(String::with_capacity(PIN_MAX)),
+            focus: Focus::Cancel,
             shown_at: None,
             enter_held: false,
             length: (PIN_MIN, PIN_MAX),
@@ -182,8 +193,9 @@ impl State {
         }
     }
 
-    /// The keyboard works on the dialog as a whole: there is one field.
-    /// `answerable` tells whether a yes is taken yet.
+    /// The keyboard works on the dialog as a whole: there is one field, and
+    /// the two buttons of a question are told apart by `focus` alone.
+    /// `answerable` tells whether Enter is taken for an answer yet.
     fn keys(&mut self, kind: Kind, events: &[Event], answerable: bool) {
         for event in events {
             match event {
@@ -192,6 +204,16 @@ impl State {
                     pressed: true,
                     ..
                 } => self.outcome = Some(Outcome::Cancelled),
+                Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    ..
+                } if kind == Kind::Confirm => {
+                    self.focus = match self.focus {
+                        Focus::Cancel => Focus::Allow,
+                        Focus::Allow => Focus::Cancel,
+                    };
+                }
                 // Enter that is held down since before the dialog came up
                 // keeps arriving, and nothing tells it from a new press:
                 // one that came too early counts for nothing until the key
@@ -201,7 +223,12 @@ impl State {
                     pressed,
                     ..
                 } if kind == Kind::Confirm => match (*pressed, answerable) {
-                    (true, true) if !self.enter_held => self.outcome = Some(Outcome::Allowed),
+                    (true, true) if !self.enter_held => {
+                        self.outcome = Some(match self.focus {
+                            Focus::Cancel => Outcome::Cancelled,
+                            Focus::Allow => Outcome::Allowed,
+                        });
+                    }
                     (true, true) => {}
                     (true, false) => self.enter_held = true,
                     (false, _) => self.enter_held = false,
@@ -240,6 +267,21 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
             .request_repaint_after(Duration::from_secs_f64(answer_wait));
     }
     ui.input(|input| state.keys(view.kind, &input.events, answerable));
+    if view.kind == Kind::Confirm {
+        // The dialog has taken these keys itself. Left in, they would press
+        // the button in focus once more, with no regard for the wait.
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter | Key::Space,
+                        ..
+                    }
+                )
+            });
+        });
+    }
 
     let window = ui.max_rect();
     let texts = view.lang.texts();
@@ -280,14 +322,32 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                     if submit.clicked() {
                         state.submit();
                     }
-                } else if view.kind == Kind::Confirm {
-                    let allow = ui.add_enabled(answerable, egui::Button::new(texts.submit));
-                    if allow.clicked() {
-                        state.outcome = Some(Outcome::Allowed);
-                    }
                 }
-                if ui.button(texts.cancel).clicked() {
+                let allow = (view.kind == Kind::Confirm)
+                    .then(|| ui.add_enabled(answerable, egui::Button::new(texts.submit)));
+                if allow.as_ref().is_some_and(|allow| allow.clicked()) {
+                    state.outcome = Some(Outcome::Allowed);
+                }
+                let cancel = ui.button(texts.cancel);
+                if cancel.clicked() {
                     state.outcome = Some(Outcome::Cancelled);
+                }
+                if let Some(allow) = allow {
+                    // The button that Enter presses is drawn as the one in
+                    // focus. Which one that is the dialog decides: wherever
+                    // Tab or an arrow has moved it, it is put back here.
+                    let focused = match state.focus {
+                        Focus::Cancel => &cancel,
+                        Focus::Allow => &allow,
+                    };
+                    if !focused.enabled() {
+                        // "OK" cannot be used yet, so it cannot be in focus
+                        // either; no button is, until it can.
+                        cancel.surrender_focus();
+                    } else if !focused.has_focus() {
+                        focused.request_focus();
+                        ui.ctx().request_repaint();
+                    }
                 }
             });
         });

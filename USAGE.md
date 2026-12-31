@@ -466,9 +466,14 @@ Where: root@db.example.com
 Key:   work laptop (SHA256:Ul1Bom...)
 ```
 
-- Enter is "OK". Esc is "Cancel".
-- "OK" does not react in the first half second. A key that you pressed for
-  the terminal a moment earlier cannot answer the dialog by accident.
+- The dialog opens with "Cancel" as the button in focus, so Enter alone is
+  "Cancel". To say "OK" from the keyboard, press Tab and then Enter. Tab
+  moves between the two buttons, and the one in focus has an outline.
+  Space presses nothing.
+- Esc is "Cancel".
+- "OK" and Enter do not react in the first half second. A key that you
+  pressed for the terminal a moment earlier cannot answer the dialog by
+  accident.
 - If the dialog cannot be shown, the request is refused.
 - `unknown-data` and `host-mismatch` in `[policy]` apply to these keys too.
   They are checked before the other agent is asked for anything.

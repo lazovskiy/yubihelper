@@ -688,10 +688,120 @@ fn question_is_answered_with_a_yes_by_its_ok_button() {
 }
 
 #[test]
-fn question_is_answered_with_a_yes_by_enter() {
+fn question_is_answered_with_a_yes_by_tab_and_enter() {
     let mut harness = question_on_screen();
+    press(&mut harness, Key::Tab);
+    assert_eq!(harness.state().outcome, None, "Tab alone answers nothing");
     press(&mut harness, Key::Enter);
     assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+/// A lone Enter is the key most likely meant for another window: it must
+/// never be a yes.
+#[test]
+fn enter_alone_refuses_the_question() {
+    let mut harness = question_on_screen();
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn second_tab_brings_enter_back_to_cancel() {
+    let mut harness = question_on_screen();
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn shift_tab_moves_between_the_buttons_as_tab_does() {
+    let mut harness = question_on_screen();
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    harness.run();
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+/// The button that Enter presses is the one shown as in focus.
+#[test]
+fn question_shows_which_button_enter_presses() {
+    let mut harness = question_on_screen();
+    assert!(harness.get_by_label("Отмена").is_focused());
+    assert!(!harness.get_by_label("OK").is_focused());
+    press(&mut harness, Key::Tab);
+    assert!(harness.get_by_label("OK").is_focused());
+    assert!(!harness.get_by_label("Отмена").is_focused());
+    press(&mut harness, Key::Tab);
+    assert!(harness.get_by_label("Отмена").is_focused());
+    assert_eq!(harness.state().outcome, None);
+}
+
+/// Tab goes between the two buttons only: the cross of the title bar and
+/// the arrows take no part.
+#[test]
+fn focus_of_a_question_goes_nowhere_but_its_two_buttons() {
+    let mut harness = question_on_screen();
+    for key in [
+        Key::ArrowLeft,
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowDown,
+    ] {
+        press(&mut harness, key);
+        assert!(harness.get_by_label("Отмена").is_focused(), "{key:?}");
+    }
+    for round in 0..3 {
+        press(&mut harness, Key::Tab);
+        assert!(harness.get_by_label("OK").is_focused(), "round {round}");
+        press(&mut harness, Key::Tab);
+        assert!(harness.get_by_label("Отмена").is_focused(), "round {round}");
+    }
+    assert!(!harness.get_by_label("Закрыть").is_focused());
+}
+
+/// Space presses the button in focus in most dialogs. Here it does not:
+/// a word typed for another window has spaces in it.
+#[test]
+fn space_presses_neither_button_of_a_question() {
+    let mut harness = question_on_screen();
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().outcome, None, "on Cancel");
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().outcome, None, "on OK");
+}
+
+/// "OK" cannot be used in the first half second, so it is not shown as
+/// the button in focus before that, and neither is "Cancel" after Tab.
+#[test]
+fn tab_in_the_first_half_second_is_kept_and_shown_when_ok_can_be_used() {
+    let mut harness = question(0.01);
+    harness.key_press(Key::Tab);
+    harness.run_steps(3);
+    assert!(!harness.get_by_label("OK").is_focused());
+    assert!(!harness.get_by_label("Отмена").is_focused());
+    harness.run_steps(60);
+    assert!(harness.get_by_label("OK").is_focused());
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+/// Tab and Enter typed for another window, one after the other, in the
+/// first half second: neither the yes nor the no is taken.
+#[test]
+fn tab_and_enter_in_the_first_half_second_answer_nothing() {
+    let mut harness = question(0.01);
+    harness.key_press(Key::Tab);
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.run_steps(60);
+    assert_eq!(harness.state().outcome, None);
+
+    let mut harness = question(0.01);
+    harness.key_press(Key::Enter);
+    harness.run_steps(60);
+    assert_eq!(harness.state().outcome, None, "no early no either");
 }
 
 #[test]
@@ -738,6 +848,7 @@ fn question_takes_no_yes_in_its_first_half_second() {
     // 0.6 s later.
     harness.run_steps(60);
     assert_eq!(harness.state().outcome, None, "an early key is not kept");
+    press(&mut harness, Key::Tab);
     press(&mut harness, Key::Enter);
     assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
 }
@@ -775,6 +886,7 @@ fn key_held_down_since_before_the_dialog_is_not_an_answer() {
     harness.event(enter(false));
     harness.step();
     assert_eq!(harness.state().outcome, None, "letting go allows nothing");
+    harness.key_press(Key::Tab);
     harness.event(enter(true));
     harness.step();
     assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
