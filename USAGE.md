@@ -132,11 +132,36 @@ To see what the agent heard, run it with `RUST_LOG=info`:
 
 ```
 watching logind for a locked session and for sleep
-the session is locked: the PIN is forgotten
+the session is locked: the PIN is forgotten, waiting requests are refused
+```
+
+### Requests that wait when you lock the screen
+
+The lock and the sleep also end every request that is waiting at that
+moment. The agent refuses the client at once and closes the dialog. This
+holds for a request that:
+
+- waits for the PIN;
+- waits for a touch;
+- waits in the queue behind another request;
+- asks you about a key of the other agent.
+
+Example: you run `git fetch`, the key starts to blink, and you lock the
+screen and walk away. `git` fails with `agent refused operation`. The key
+keeps blinking until its own timeout, because nothing can stop it. If
+somebody touches it meanwhile, the signature is thrown away. After you
+unlock, run the command again: it asks for the PIN, as the PIN was
+forgotten.
+
+The agent's log says why such a request ended:
+
+```
+signature refused: cancelled: the screen was locked or the computer goes to sleep
 ```
 
 On macOS the agent does not notice the lock or the sleep. There the PIN is
-forgotten by time, when the key is pulled out, and by `ssh-add -D`.
+forgotten by time, when the key is pulled out, and by `ssh-add -D`, and a
+request that waits is not refused.
 
 ## Set up the whole session: `yubihelper install`
 
