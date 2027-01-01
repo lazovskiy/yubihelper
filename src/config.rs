@@ -378,9 +378,9 @@ mod tests {
     }
 
     #[test]
-    fn word_about_a_key_without_touch_holds_for_ninety_days_unless_told() {
+    fn word_about_a_key_without_touch_holds_for_fourteen_days_unless_told() {
         let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.policy.no_touch_accept_days, 90);
+        assert_eq!(config.policy.no_touch_accept_days, 14);
         let config: Config = toml::from_str("[policy]\nno_touch_accept_days = 7\n").unwrap();
         assert_eq!(config.policy.no_touch_accept_days, 7);
         // The policy of dialogs is as it was.

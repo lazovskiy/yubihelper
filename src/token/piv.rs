@@ -346,7 +346,7 @@ impl Token for PivToken {
             Err(CardError::WrongPin { tries }) => {
                 Err(TokenError::Device(format!("wrong PIN, {tries} tries left")))
             }
-            Err(CardError::PinBlocked) => Err(TokenError::Device("the PIN is blocked".into())),
+            Err(CardError::PinBlocked) => Err(TokenError::PinBlocked),
             Err(CardError::NotTouched) => Err(TokenError::NotTouched),
             Err(e) => Err(TokenError::Device(format!("signing: {e}"))),
         }
@@ -450,6 +450,15 @@ impl PivToken {
             texts.pin_request,
             &[("key", &self.aliases.label_with_device(device, &slot))],
         );
+        // A blocked PIN is not asked for: the user would type it for
+        // nothing, and the request is refused with the reason instead.
+        if needs_pin && self.pins.get(device).is_none() {
+            match card::pin_tries_on_reader(&reader, device) {
+                Ok(Some(0)) => return Err(TokenError::PinBlocked),
+                Ok(_) => {}
+                Err(e) => log::debug!("the tries of the PIN are not known: {e}"),
+            }
+        }
         let mut error: Option<String> = None;
         // The aliases typed with the PIN: kept once the device has taken
         // that PIN, shown again for another try when it has not.
@@ -539,7 +548,7 @@ impl PivToken {
                 }
                 Err(CardError::PinBlocked) => {
                     self.pins.forget_device(device);
-                    return Err(TokenError::Device("the PIN is blocked".into()));
+                    return Err(TokenError::PinBlocked);
                 }
                 Err(CardError::NotTouched) => return Err(TokenError::NotTouched),
                 Err(CardError::Abandoned) => return Err(TokenError::Abandoned),
@@ -680,6 +689,18 @@ fn device_error(what: &str, error: yubikey::Error) -> TokenError {
     TokenError::Device(format!("{what}: {error}"))
 }
 
+/// The PIN policy as the tools of the device name it. `None`: the slot does
+/// not say.
+pub fn pin_word(policy: Option<PinPolicy>) -> &'static str {
+    match policy {
+        Some(PinPolicy::Never) => "never",
+        Some(PinPolicy::Once) => "once",
+        Some(PinPolicy::Always) => "always",
+        Some(PinPolicy::Default) => "default",
+        None => "unknown",
+    }
+}
+
 /// What the slot says of the touch. `None`: the firmware does not report
 /// slot metadata.
 fn touch_of(reported: Option<PivTouchPolicy>) -> TouchPolicy {
@@ -730,9 +751,9 @@ fn read_device(yubikey: &mut YubiKey, slots: &[SlotId]) -> (Vec<SlotKey>, bool) 
         );
         if touch.signs_untouched() {
             log::warn!(
-                "PIV slot {}: the key can sign without a touch. The user is asked before \
-                 each signature, until they say in that dialog that they accept the risk. \
-                 Put \"no-touch\" into `refuse` of the configuration to leave such keys out",
+                "PIV slot {}: the key can sign without a touch. With \"no-touch\" in `refuse` \
+                 of the configuration such keys are left out. Without it the user is asked \
+                 before each signature, until they say in that dialog that they accept the risk",
                 slot_name(slot),
             );
         }
@@ -1120,6 +1141,19 @@ mod tests {
             pin_policy: Some(pin),
             touch_policy: Some(touch),
         })
+    }
+
+    #[test]
+    fn policies_are_named_as_the_tools_of_the_device_name_them() {
+        assert_eq!(pin_word(Some(PinPolicy::Once)), "once");
+        assert_eq!(pin_word(Some(PinPolicy::Always)), "always");
+        assert_eq!(pin_word(Some(PinPolicy::Never)), "never");
+        assert_eq!(pin_word(Some(PinPolicy::Default)), "default");
+        assert_eq!(pin_word(None), "unknown");
+        assert_eq!(TouchPolicy::Always.word(), "always");
+        assert_eq!(TouchPolicy::Cached.word(), "cached");
+        assert_eq!(TouchPolicy::Never.word(), "never");
+        assert_eq!(TouchPolicy::Unknown.word(), "unknown");
     }
 
     #[test]

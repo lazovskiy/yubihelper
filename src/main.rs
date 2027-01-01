@@ -26,7 +26,7 @@ use yubihelper::prompt::{self, Dialog};
 #[cfg(target_os = "linux")]
 use yubihelper::session;
 use yubihelper::tags;
-use yubihelper::token::piv::{PivToken, slot_name};
+use yubihelper::token::piv::{PivToken, pin_word, slot_name};
 use yubihelper::token::{Token, watch};
 use yubihelper::ui;
 use yubihelper::upstream::{self, FORMER_SOCKET_VARIABLE, Upstream};
@@ -295,10 +295,10 @@ fn print_keys(config: &Config) -> anyhow::Result<()> {
     }
     for key in keys {
         println!(
-            "# slot {}: touch {:?}, PIN {:?}",
+            "# slot {}: touch {}, PIN {}",
             slot_name(key.slot),
-            key.touch,
-            key.pin_policy
+            key.touch.word(),
+            pin_word(key.pin_policy)
         );
         println!("{}", PublicKey::new(key.key, key.comment).to_openssh()?);
     }

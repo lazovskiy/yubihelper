@@ -297,6 +297,27 @@ fn verify(card: &mut impl Channel, pin: &[u8]) -> Result<(), CardError> {
     }
 }
 
+/// Asks how many tries of the PIN are left. That spends none: a VERIFY
+/// command that carries no PIN only reports. `Some(0)` is a blocked PIN,
+/// `None` a device that does not say.
+pub fn pin_tries(card: &mut impl Channel, serial: u32) -> Result<Option<u8>, CardError> {
+    select(card, &PIV_APPLET)?;
+    let found = self::serial(card)?;
+    if found != serial {
+        return Err(CardError::WrongDevice { found });
+    }
+    Ok(
+        match exchange(card, &command(0x00, INS_VERIFY, 0x00, PIN_REFERENCE, &[]))? {
+            (_, SW_BLOCKED) => Some(0),
+            (_, sw) if sw & 0xfff0 == 0x63c0 => Some((sw & 0x000f) as u8),
+            (_, sw) => {
+                log::debug!("the tries of the PIN are not told: status {sw:04x}");
+                None
+            }
+        },
+    )
+}
+
 fn general_authenticate(
     card: &mut impl Channel,
     algorithm: u8,
@@ -487,6 +508,20 @@ pub fn metadata_on_reader(
     serial: u32,
     slots: &[u8],
 ) -> Result<Vec<Option<SlotMetadata>>, CardError> {
+    on_reader(reader, |card| metadata(card, serial, slots))
+}
+
+/// [`pin_tries`] on the card in `reader`, in a transaction of its own.
+pub fn pin_tries_on_reader(reader: &str, serial: u32) -> Result<Option<u8>, CardError> {
+    on_reader(reader, |card| pin_tries(card, serial))
+}
+
+/// Runs `ask` on the card in `reader`, in a transaction of its own that
+/// leaves the card as it is.
+fn on_reader<T>(
+    reader: &str,
+    ask: impl FnOnce(&mut Held) -> Result<T, CardError>,
+) -> Result<T, CardError> {
     let failed =
         |what: &str, e: pcsc::Error| CardError::Transport(format!("{what}: PC/SC error: {e}"));
     let reader = CString::new(reader).map_err(|_| CardError::Malformed("reader name"))?;
@@ -497,7 +532,7 @@ pub fn metadata_on_reader(
         .map_err(|e| failed("connecting to the YubiKey", e))?;
     let known = match card.transaction() {
         Ok(transaction) => {
-            let known = metadata(&mut Held(&transaction), serial, slots);
+            let known = ask(&mut Held(&transaction));
             if let Err((_, e)) = transaction.end(pcsc::Disposition::LeaveCard) {
                 log::debug!("ending the PC/SC transaction: {e}");
             }
@@ -1192,6 +1227,45 @@ mod tests {
                 GET_RESPONSE
             ]
         );
+    }
+
+    /// VERIFY that carries no PIN.
+    const ASK_TRIES: &[u8] = &[0x00, 0x20, 0x00, 0x80, 0x00];
+
+    #[test]
+    fn tries_of_the_pin_are_asked_without_a_pin() {
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &[0x63, 0xc2]]);
+        assert_eq!(pin_tries(&mut card, SERIAL).unwrap(), Some(2));
+        assert_eq!(card.sent, [SELECT_PIV, GET_SERIAL, ASK_TRIES]);
+    }
+
+    #[test]
+    fn blocked_pin_is_no_tries_left() {
+        // "Authentication method blocked".
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &[0x69, 0x83]]);
+        assert_eq!(pin_tries(&mut card, SERIAL).unwrap(), Some(0));
+        // Some cards count down to zero instead.
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &[0x63, 0xc0]]);
+        assert_eq!(pin_tries(&mut card, SERIAL).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn device_that_does_not_tell_its_tries_is_not_taken_for_blocked() {
+        for status in [&[0x90, 0x00], &[0x6a, 0x80]] {
+            let mut card = Script::new(&[OK, SERIAL_ANSWER, status]);
+            assert_eq!(pin_tries(&mut card, SERIAL).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn tries_are_not_asked_of_another_device() {
+        let other = concat(&[&(SERIAL + 1).to_be_bytes(), OK]);
+        let mut card = Script::new(&[OK, &other]);
+        assert_eq!(
+            pin_tries(&mut card, SERIAL),
+            Err(CardError::WrongDevice { found: SERIAL + 1 })
+        );
+        assert_eq!(card.sent, [SELECT_PIV, GET_SERIAL]);
     }
 
     #[test]

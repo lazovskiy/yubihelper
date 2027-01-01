@@ -101,6 +101,9 @@ key up in `known_hosts` to find the name.
   `then on to: b → db`, and the dialog for `b` says `then on to: db`. The
   dialog for `db` itself has no such line.
 
+  A host that you name by an alias of `ssh_config` is shown with its
+  address: `then on to: b (10.0.0.2) → db (10.0.0.3)`.
+
   This line is read from the command lines of the `ssh` processes, the same
   ones the dialog shows under "Who". No signature confirms it. Trust it as
   much as you trust the "Who" lines.
@@ -285,7 +288,19 @@ soft:
 - the client is refused at once;
 - the key keeps blinking until its own timeout;
 - a signature made by a late touch is thrown away;
-- the next request waits for that timeout.
+- the next request waits for that timeout. While it waits, a window says
+  that the key is still busy and for about how long, and tells you not to
+  touch the key. When the key is free, the window goes and the request goes
+  on. If you close the window, the request that waits is given up.
+
+```
+The key YubiKey #12345678 is still busy with a request that was cancelled. Do not touch it.
+This request goes on when the key is free, in about 12 s.
+
+Who:   ssh db (pid 41202)
+       ← bash (pid 40977)
+Where: alice@db.example.com
+```
 
 The dialog shows the timeout. The key does not report it. So the agent
 starts with the 15 seconds that Yubico documents, and replaces them with

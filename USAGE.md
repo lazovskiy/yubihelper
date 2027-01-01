@@ -116,6 +116,31 @@ Example: you log in, type the PIN and touch the key. You pull the key out to
 go for lunch and plug it in when you are back. The next `ssh` asks for the
 PIN again.
 
+A wrong PIN is not the same as a forgotten one. The dialog comes back and
+says how many tries are left: `WARNING: wrong PIN, tries left: 2`.
+
+### When the PIN is blocked
+
+After three wrong PINs in a row the YubiKey takes no PIN at all. yubihelper
+then refuses the request and does not ask for the PIN: you would type it
+for nothing. A window says why:
+
+```
+The PIN of the key YubiKey #12345678 PIV 9a is blocked. The request was refused.
+Too many wrong PINs were entered. Unblock the PIN with the PUK: ykman piv access unblock-pin
+
+Who:   ssh db (pid 41202)
+       ← bash (pid 40977)
+Where: alice@db.example.com
+Key:   YubiKey #12345678 PIV 9a (SHA256:Zk3vQ0...)
+```
+
+The command is from the package `yubikey-manager`. It asks for the PUK and
+for a new PIN. The window only tells you something, like the windows about
+an expired certificate: there is nothing to approve in it.
+
+### Other things that make the agent forget the PIN
+
 The agent watches every card reader, not only the YubiKey. If you take a
 smart card out of another reader, the PIN is forgotten too.
 
@@ -754,7 +779,7 @@ Who:   ssh db (pid 41202)
 Where: root@db.example.com
 Key:   YubiKey #12345678 PIV 9c (SHA256:g2x0o/z6I1yb...)
 
-[ ] I accept the risk, don't ask me again for 90 days  [Cancel] [OK]
+[ ] I accept the risk, don't ask me again for 14 days  [Cancel] [OK]
 ```
 
 What happens with each kind of key:
@@ -775,20 +800,20 @@ What happens with each kind of key:
   [`refuse`](#refuse-which-requests-are-refused). On such a machine, answer
   in a terminal: see [Without a display](#without-a-display-yubihelper-accept).
 
-### "I accept the risk, don't ask me again for 90 days"
+### "I accept the risk, don't ask me again for 14 days"
 
 Tick the box and click "OK". yubihelper signs and does not ask about this
-key for 90 days. Then it asks again.
+key for 14 days. Then it asks again.
 
 It is one key that you accept: the key with this fingerprint, in this slot,
 on this YubiKey. A new key made in the same slot is asked about again.
 
 Example: your YubiKey has a key with `never` in slot `9c`, and a script
 uses it every five minutes. You tick the box once. The script then runs
-without a dialog for 90 days, and the key in slot `9a` with `always` works
+without a dialog for 14 days, and the key in slot `9a` with `always` works
 as before.
 
-To change the 90 days:
+To change the 14 days:
 
 ```toml
 [policy]
@@ -815,7 +840,7 @@ box, the key signs two things: what the client asked for, and the words
 "this key, in this slot of this YubiKey, may sign unasked until this time".
 yubihelper checks that signature each time the key is used.
 
-- `until` is the end of the 90 days, in seconds since 1970. It is part of
+- `until` is the end of the 14 days, in seconds since 1970. It is part of
   the signed words. A record with another `until` is not valid.
 - A record copied from another key, another slot or another YubiKey is not
   valid.
@@ -824,7 +849,7 @@ yubihelper checks that signature each time the key is used.
 - If the key cannot make the second signature, the client still gets its
   signature. The log says that your answer was not recorded, and yubihelper
   asks again next time.
-- **To be asked again before the 90 days end**, delete the record and
+- **To be asked again before the 14 days end**, delete the record and
   restart the agent. A program that copied the record before can put it
   back, and it is valid until its `until`. To be sure, use
   [`no-touch`](#leave-such-keys-out) or make a new key in the slot.
@@ -845,12 +870,12 @@ key it is about, and then asks you for the PIN:
 
 ```
 $ yubihelper accept
-YubiKey #12345678 PIV 9c (SHA256:g2x0o/z6I1yb...) would sign unasked for 90 days.
+YubiKey #12345678 PIV 9c (SHA256:g2x0o/z6I1yb...) would sign unasked for 14 days.
 A key that signs without a touch signs for any program of yours, and the key
 does not blink. The agent asks you before each such signature. With the PIN you
 accept that risk: the agent stops asking about this key for that time.
 PIN of the YubiKey:
-YubiKey #12345678 PIV 9c signs unasked for 90 days from now
+YubiKey #12345678 PIV 9c signs unasked for 14 days from now
 ```
 
 - The PIN is not shown while you type it. It is read from the terminal, not
@@ -1100,7 +1125,7 @@ resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 # Requests in this list are refused. Otherwise they are signed with a
 # warning in the dialog.
 refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch", "no-touch"
-no_touch_accept_days = 90  # default; how long "don't ask me again" holds for a key without touch
+no_touch_accept_days = 14  # default; how long "don't ask me again" holds for a key without touch
 
 [upstream]
 # The other agent: the one with the keys that are not on the YubiKey.
@@ -1186,6 +1211,10 @@ dialog is then the only notice you get.
   them or cover them. The prompt of `pinentry-gnome3` is different: it
   belongs to the desktop shell. Set `pin = "pinentry"` to have the PIN asked
   that way.
+- **A login over `ssh` to the machine with the YubiKey may not reach the
+  key.** On Ubuntu `pcscd` lets in only the user of the local graphical
+  session, by a rule of polkit. yubihelper then says `Access was denied
+  because of a security violation`. Run yubihelper in the graphical session.
 - **Where the dialogs were tried:** in a real window on X11 and on GNOME
   with Wayland, and nowhere else. The window is created with the size that
   its text needs. The buttons stay at its bottom edge, whatever size the

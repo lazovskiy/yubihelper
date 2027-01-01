@@ -33,6 +33,16 @@ impl TouchPolicy {
     pub fn signs_untouched(self) -> bool {
         matches!(self, Self::Never | Self::Cached)
     }
+
+    /// The policy as the tools of the device name it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Always => "always",
+            Self::Cached => "cached",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// Points of no return inside [`Token::sign`].
@@ -60,6 +70,10 @@ pub enum TokenError {
     Unsupported(String),
     #[error("PIN entry was cancelled")]
     PinCancelled,
+    /// Too many wrong PINs: the device takes no PIN until it is unblocked
+    /// with the PUK.
+    #[error("the PIN is blocked")]
+    PinBlocked,
     #[error("the key refused to sign: it was not touched in time")]
     NotTouched,
     #[error("the request was abandoned before signing started")]

@@ -65,7 +65,8 @@ install -Dm755 yubihelper-x86_64-linux ~/.local/bin/yubihelper
 The binary runs on any distribution with glibc 2.17 or newer. It needs:
 
 - `pcscd` running (`sudo apt install pcscd`);
-- a graphical session, Wayland or X11.
+- a graphical session, Wayland or X11. On X11 the dialogs also need the
+  library `libxkbcommon-x11` (`sudo apt install libxkbcommon-x11-0`).
 
 If the `pcscd` of your distribution refuses the binary, [build from
 source](BUILDING.md).
@@ -93,7 +94,7 @@ keys in the format of `authorized_keys`:
 
 ```
 $ yubihelper keys
-# slot 9a: touch Always, PIN Some(Once)
+# slot 9a: touch always, PIN once
 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAA... YubiKey #12345678 PIV 9a
 ```
 
@@ -153,10 +154,11 @@ A dialog with the same three emoji appears. Read it, then touch the key.
 - **The key enforces the touch, not the agent.** Generate the key with touch
   policy `always`. A key with policy `never` or `cached` can sign without a
   touch, with any agent. yubihelper asks you before such a key signs, until
-  you tick "I accept the risk, don't ask me again for 90 days". See
+  you tick "I accept the risk, don't ask me again for 14 days". See
   [Keys that sign without a touch](USAGE.md#keys-that-sign-without-a-touch).
 - **You cannot interrupt a key that waits for a touch.** After "Cancel" the
   client is refused at once, but the key stays busy for about 15 seconds.
+  A request that comes meanwhile waits, and a window says so.
 - **Supported keys on the YubiKey:** RSA 1024/2048 and ECDSA P-256/P-384.
   With firmware 5.7 or newer also Ed25519 and RSA 3072/4096.
 - **SSH user certificates work.** Put the certificate of a YubiKey key in

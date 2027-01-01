@@ -126,6 +126,9 @@ pub struct Agent {
     /// tell; this starts as the documented value and is replaced by what is
     /// observed when a request runs into the timeout.
     touch_timeout_ms: Arc<AtomicU64>,
+    /// When the key began to wait for the touch of a request that was
+    /// cancelled since, and is still waiting: see `leave_to_finish`.
+    waits_out: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Marks handed out to `ssh` processes, see `tags`.
     marks: Arc<std::sync::Mutex<Marks>>,
     /// Where the keys that are not on the token come from.
@@ -318,6 +321,7 @@ impl Agent {
             settings,
             signing: Arc::new(Mutex::new(())),
             touch_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_TOUCH_TIMEOUT.as_millis() as u64)),
+            waits_out: Arc::default(),
             marks: Arc::default(),
             upstream,
             waiting: Arc::default(),
@@ -1189,10 +1193,7 @@ impl Agent {
         }
         self.refuse_stale_certificate(&details)?;
 
-        let reservation = tokio::select! {
-            guard = self.signing.clone().lock_owned() => guard,
-            _ = cancel.cancelled() => return Err(Refusal::Cancelled(cancel.why())),
-        };
+        let reservation = self.reserve_key(&info, &details, &cancel).await?;
         // Before the PIN: a no costs the user nothing more.
         let accept = self.ask_before_untouched(&info, &details, &cancel).await?;
 
@@ -1225,6 +1226,11 @@ impl Agent {
                     dialog.close().await;
                     let result = result.map_err(|e| Refusal::Internal(e.to_string()))?;
                     note_touch_timeout(&self.touch_timeout_ms, touch_started, &result);
+                    if let Err(TokenError::PinBlocked) = &result {
+                        // Nothing else tells the user why: the client
+                        // only says that the agent refused.
+                        self.tell(&prompt::render_pin_blocked(&details));
+                    }
                     return result.map_err(Refusal::Token);
                 }
                 Some(()) = touch_rx.recv(), if touch_started.is_none() => {
@@ -1276,6 +1282,63 @@ impl Agent {
         }
     }
 
+    /// Waits for the turn of this request at the key.
+    ///
+    /// A key that still waits for the touch of a cancelled request can be
+    /// busy for many seconds, and nothing on the screen would say why the
+    /// new request does not go on. A window says it meanwhile. Closing
+    /// that window gives this request up.
+    async fn reserve_key(
+        &self,
+        info: &KeyInfo,
+        details: &Details,
+        cancel: &Cancel,
+    ) -> Result<OwnedMutexGuard<()>, Refusal> {
+        let mut told = None;
+        if self.signing.try_lock().is_err()
+            && let Some(left) = self.wait_of_cancelled()
+            && let Some(dialog) = &self.settings.dialog
+        {
+            let device = self.token.device_name(&info.key);
+            let text = prompt::render_busy(details, device.as_deref(), left);
+            let time = prompt::TouchTime {
+                total: Duration::from_millis(self.touch_timeout_ms.load(Ordering::Relaxed)),
+                left,
+            };
+            // Without the window the request waits as it did before.
+            told = dialog
+                .spawn_timed(&text, Some(time))
+                .inspect_err(|e| log::debug!("cannot say that the key is busy: {e}"))
+                .ok();
+        }
+        let dismissed = async {
+            match &mut told {
+                Some(child) => {
+                    let _ = child.wait().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            // Dropping the child closes the window.
+            guard = self.signing.clone().lock_owned() => Ok(guard),
+            _ = dismissed => Err(Refusal::Cancelled("dismissed while the key was busy")),
+            _ = cancel.cancelled() => Err(Refusal::Cancelled(cancel.why())),
+        }
+    }
+
+    /// How long the key may still wait for the touch of a request that
+    /// was cancelled, when that is long enough to be worth a window.
+    fn wait_of_cancelled(&self) -> Option<Duration> {
+        /// A wait shorter than this is over before a window could say it.
+        const WORTH_TELLING: Duration = Duration::from_millis(700);
+        let since = (*locked(&self.waits_out))?;
+        let total = Duration::from_millis(self.touch_timeout_ms.load(Ordering::Relaxed));
+        total
+            .checked_sub(since.elapsed())
+            .filter(|left| *left >= WORTH_TELLING)
+    }
+
     /// Lets an abandoned signature come to its end by itself.
     ///
     /// Nothing can interrupt a key that is waiting for a touch (see
@@ -1289,8 +1352,14 @@ impl Agent {
         touch_started: Option<Instant>,
     ) {
         let touch_timeout_ms = self.touch_timeout_ms.clone();
+        // A request that was given up before the key waited for a touch is
+        // over at once: there is nothing to wait out.
+        let waits_out = self.waits_out.clone();
+        *locked(&waits_out) = touch_started;
         tokio::spawn(async move {
-            if let Ok(result) = job.await {
+            let result = job.await;
+            *locked(&waits_out) = None;
+            if let Ok(result) = result {
                 note_touch_timeout(&touch_timeout_ms, touch_started, &result);
                 if result.is_ok() {
                     log::warn!(

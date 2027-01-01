@@ -181,6 +181,14 @@ pub struct Texts {
     pub certificate_file: &'static str,
     pub title_refused: &'static str,
     pub refused_heading: &'static str,
+    pub title_busy: &'static str,
+    /// `{key}`.
+    pub busy_heading: &'static str,
+    /// `{secs}`.
+    pub busy_wait: &'static str,
+    /// `{key}`.
+    pub pin_blocked_heading: &'static str,
+    pub pin_blocked_advice: &'static str,
     pub title_stale: &'static str,
     pub stale_heading: &'static str,
     /// The units a span of time is written in, the largest first.
@@ -206,7 +214,7 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 70] {
+    pub fn all(&self) -> [&'static str; 75] {
         [
             self.title_touch,
             self.title_pin,
@@ -262,6 +270,11 @@ impl Texts {
             self.certificate_file,
             self.title_refused,
             self.refused_heading,
+            self.title_busy,
+            self.busy_heading,
+            self.busy_wait,
+            self.pin_blocked_heading,
+            self.pin_blocked_advice,
             self.title_stale,
             self.stale_heading,
             self.unit_day,
@@ -337,6 +350,11 @@ static EN: Texts = Texts {
     certificate_file: "File: {file}",
     title_refused: "YubiKey: request refused",
     refused_heading: "The request was refused. The key was not used.",
+    title_busy: "YubiKey: the key is busy",
+    busy_heading: "The key {key} is still busy with a request that was cancelled. Do not touch it.",
+    busy_wait: "This request goes on when the key is free, in about {secs} s.",
+    pin_blocked_heading: "The PIN of the key {key} is blocked. The request was refused.",
+    pin_blocked_advice: "Too many wrong PINs were entered. Unblock the PIN with the PUK: ykman piv access unblock-pin",
     title_stale: "SSH certificate: time to renew",
     stale_heading: "A certificate for a key of the YubiKey is out of date. It is not offered to servers.",
     unit_day: "d",
@@ -410,6 +428,11 @@ static RU: Texts = Texts {
     certificate_file: "Файл: {file}",
     title_refused: "YubiKey: запрос отклонён",
     refused_heading: "Запрос отклонён. Ключ не использовался.",
+    title_busy: "YubiKey: ключ занят",
+    busy_heading: "Ключ {key} ещё занят отменённым запросом. Не касайся его.",
+    busy_wait: "Этот запрос продолжится, когда ключ освободится: примерно через {secs} с.",
+    pin_blocked_heading: "PIN ключа {key} заблокирован. Запрос отклонён.",
+    pin_blocked_advice: "Слишком много раз введён неверный PIN. Разблокируйте PIN с помощью PUK: ykman piv access unblock-pin",
     title_stale: "SSH-сертификат: пора обновить",
     stale_heading: "Сертификат для ключа на YubiKey не действует. Серверам он не предлагается.",
     unit_day: "д",
@@ -483,6 +506,11 @@ static FI: Texts = Texts {
     certificate_file: "Tiedosto: {file}",
     title_refused: "YubiKey: pyyntö hylätty",
     refused_heading: "Pyyntö hylättiin. Avainta ei käytetty.",
+    title_busy: "YubiKey: avain on varattu",
+    busy_heading: "Avain {key} on vielä varattu peruutetulle pyynnölle. Älä kosketa sitä.",
+    busy_wait: "Tämä pyyntö jatkuu, kun avain vapautuu: noin {secs} s kuluttua.",
+    pin_blocked_heading: "Avaimen {key} PIN on lukittu. Pyyntö hylättiin.",
+    pin_blocked_advice: "Väärä PIN annettiin liian monta kertaa. Avaa PIN PUK-koodilla: ykman piv access unblock-pin",
     title_stale: "SSH-varmenne: aika uusia",
     stale_heading: "YubiKeyn avaimen varmenne ei ole voimassa. Sitä ei tarjota palvelimille.",
     unit_day: "pv",
