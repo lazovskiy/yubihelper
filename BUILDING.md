@@ -75,16 +75,18 @@ machine.
 | `tests/agent.rs` | Runs the agent with a software token, and a script in place of the dialog. It uses the real `ssh`, `ssh-add`, `ssh-keygen` and a throwaway `sshd`. It also covers the marks through `Match exec`. |
 | `tests/ui.rs` | Drives the built-in dialogs without a window. With `YKH_SNAPSHOT_DIR=<dir>` it also draws them to PNG files. |
 | `tests/process.rs` | Starts the real binary and checks what the kernel lets its parent do to it. |
-| `tests/cli.rs` | Starts the real binary the way `ssh-agent` is started: in the background, through `eval` in a shell, with `-k`, and around a command. |
+| `tests/cli.rs` | Starts the real binary the way `ssh-agent` is started: in the background, through `eval` in a shell, with `-k`, and around a command. It also runs `yubihelper accept` with a terminal of the test's own, against the real agent and against a stand-in for it. |
 | `tests/upstream.rs` | Puts the agent in front of a real `ssh-agent` that holds software keys. |
 | `tests/askpass.rs` | Has that `ssh-agent` ask about a key added with `ssh-add -c`, through a script that hands the question to the test. It also starts the real binary as `yubihelper-askpass`: with no display, and with a stand-in for the session manager that names one. |
 | `tests/certificates.rs` | Has `ssh-keygen` issue certificates for the key of a software token. It checks which of them the agent offers, and logs in to a throwaway `sshd` that trusts the authority and no key. It also sends the agent a login with a certificate that is out of date, the way a client does that asks no server first, and checks what the user is told. |
 | `tests/session.rs` | Starts a `dbus-daemon` of its own and takes the name of logind on it. It checks which signals of logind make the agent forget the PIN. Linux only. |
 | `tests/install.rs` | Starts the real binary as `yubihelper install` in a home directory of its own, with a stand-in for `systemctl` that keeps which units are turned on. |
 | `src/alias.rs` | Aliases of a YubiKey and its keys: how a key is shown, and the file they are kept in, written to a temporary directory. |
+| `src/consent.rs` | The record of "do not ask me again" for a key that signs without a touch. A software key signs it the way the YubiKey does, and the test checks which records hold: another key, slot, device or end does not. |
 | `src/sshconfig.rs` | Reads `ssh_config` files written for the test. One test asks the real `ssh -G` about the same file and checks that both give a host the same name. |
 | `src/token/watch.rs` | Checks, for a series of looks at the card readers, which of them mean that a card may have left. The PC/SC service itself is not part of the test. |
 | `src/token/card.rs` | Checks the commands sent to the card, byte by byte, against a scripted card. |
+| `src/pin.rs` | The PIN cache, and the PIN typed in a terminal: the test opens a terminal of its own and checks that what is typed is read and not shown. |
 
 To look at the dialogs as images:
 

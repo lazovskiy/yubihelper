@@ -15,6 +15,7 @@ use yubihelper::agent::{self, Agent, Files, Settings};
 use yubihelper::alias::{Aliases, Names};
 use yubihelper::askpass;
 use yubihelper::config::{Config, PinDialog};
+use yubihelper::consent;
 use yubihelper::daemon::{self, Fork, Shell};
 use yubihelper::i18n::Lang;
 use yubihelper::install;
@@ -83,6 +84,17 @@ enum Command {
         /// Take the setup away instead.
         #[arg(long)]
         remove: bool,
+    },
+    /// Say that a key which signs without a touch may do so unasked, as
+    /// the box in the dialog does: for a machine without a display. The
+    /// PIN is asked for in the terminal.
+    Accept {
+        /// The fingerprint of the key, as `ssh-add -l` prints it. Not
+        /// needed when one key only signs without a touch.
+        key: Option<String>,
+        /// Agent socket; overrides the configuration file.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Hardware experiments.
     Probe {
@@ -158,7 +170,11 @@ fn main() -> anyhow::Result<()> {
     // and that command is not ours to restrict: there the agent protects
     // itself once it is a process of its own.
     let runs_command = matches!(&cli.command, Command::Agent(o) if !o.command.is_empty());
-    if !runs_command {
+    // `accept` first shows the agent which program it is, which a
+    // protected process does not let be seen, and protects itself before
+    // it asks for the PIN.
+    let asks_the_agent_first = matches!(&cli.command, Command::Accept { .. });
+    if !runs_command && !asks_the_agent_first {
         platform::protect_memory().context("protecting the process memory")?;
     }
     let config = Config::load(cli.config.as_deref())?;
@@ -178,6 +194,10 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Command::Accept { key, socket } => accept(
+            &socket.unwrap_or_else(|| config.socket_path()),
+            key.as_deref().unwrap_or_default(),
+        ),
         Command::DesktopEntry { remove } => desktop_entry(remove),
         Command::Install {
             show_actions,
@@ -240,8 +260,32 @@ fn token(config: &Config, life: Option<PinLife>) -> anyhow::Result<PivToken> {
     Ok(
         PivToken::new(config.serial, config.slots.as_deref(), PinCache::new(ttl))?
             .with_devices(&config.serials)
-            .with_aliases(Arc::new(aliases)),
+            .with_aliases(Arc::new(aliases))
+            .with_acceptance_days(config.policy.no_touch_accept_days),
     )
+}
+
+/// `yubihelper accept`: tells the agent at `socket`, with the PIN typed in
+/// the terminal, that the key may sign without a touch unasked.
+fn accept(socket: &Path, key: &str) -> anyhow::Result<()> {
+    let asking = || format!("asking the agent at {}", socket.display());
+    let talk = consent::Talk::open(socket).with_context(asking)?;
+    let (found, line) = talk.name_key(key).with_context(asking)?;
+    anyhow::ensure!(found, "the agent says: {line}");
+    eprintln!(
+        "{line}.\n\
+         A key that signs without a touch signs for any program of yours, and the key\n\
+         does not blink. The agent asks you before each such signature. With the PIN you\n\
+         accept that risk: the agent stops asking about this key for that time."
+    );
+    // From here on the process holds the PIN.
+    platform::protect_memory().context("protecting the process memory")?;
+    let pin = pin::read_from_terminal("PIN of the YubiKey: ").context("reading the PIN")?;
+    anyhow::ensure!(!pin.is_empty(), "no PIN, nothing is accepted");
+    let (recorded, line) = talk.accept(&pin).with_context(asking)?;
+    anyhow::ensure!(recorded, "not accepted: {line}");
+    println!("{line}");
+    Ok(())
 }
 
 fn print_keys(config: &Config) -> anyhow::Result<()> {
@@ -286,6 +330,10 @@ fn show_dialog(kind: DialogKind) -> i32 {
             device: text("YKH_ALIAS_DEVICE_DEFAULT"),
             key: text("YKH_ALIAS_KEY_DEFAULT"),
         }),
+        (DialogKind::Confirm, _) => match text(prompt::ACCEPT).parse() {
+            Ok(days) => ui::State::with_acceptance(days),
+            Err(_) => ui::State::default(),
+        },
         (DialogKind::Touch, _) => match prompt::TouchTime::from_env() {
             Some(time) => ui::State::counting(time.total, time.left),
             None => ui::State::default(),
@@ -371,6 +419,7 @@ fn run_dialog(kind: DialogKind, dialog: prompt::Text, state: ui::State) -> i32 {
         // The only way to this status: a dialog that failed, was killed or
         // was closed does not end with it.
         Ok(ui::Outcome::Allowed) => 0,
+        Ok(ui::Outcome::AllowedForGood) => pin::EXIT_ACCEPTED,
         Ok(outcome @ (ui::Outcome::Pin(_) | ui::Outcome::PinAndNames(..))) => {
             let (pin, names) = match outcome {
                 ui::Outcome::PinAndNames(pin, names) => (pin, Some(names)),

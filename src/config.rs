@@ -7,6 +7,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use crate::agent::Refuse;
+use crate::consent;
 use crate::pin::PinLife;
 use crate::platform;
 use crate::upstream::{Confirm, Source};
@@ -62,6 +63,10 @@ pub struct PolicyConfig {
     /// Requests that are refused rather than signed with a warning in the
     /// dialog: "no-dialog", "unknown-data", "host-mismatch".
     pub refuse: Vec<Refuse>,
+    /// For how many days "do not ask me again" holds for a key that signs
+    /// without a touch. The time is fixed when the user says so: changing
+    /// this does not stretch what was said before.
+    pub no_touch_accept_days: u32,
 }
 
 impl Default for PolicyConfig {
@@ -70,6 +75,7 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             refuse: vec![Refuse::NoDialog],
+            no_touch_accept_days: consent::DEFAULT_DAYS,
         }
     }
 }
@@ -360,5 +366,25 @@ mod tests {
             own.ssh_config(),
             [platform::home_dir().join("work/ssh_config")]
         );
+    }
+
+    #[test]
+    fn keys_that_sign_without_a_touch_can_be_refused() {
+        let config: Config = toml::from_str("[policy]\nrefuse = [\"no-touch\"]\n").unwrap();
+        assert_eq!(config.policy.refuse, [Refuse::NoTouch]);
+        // Not refused unless asked for.
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.policy.refuse.contains(&Refuse::NoTouch));
+    }
+
+    #[test]
+    fn word_about_a_key_without_touch_holds_for_ninety_days_unless_told() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.policy.no_touch_accept_days, 90);
+        let config: Config = toml::from_str("[policy]\nno_touch_accept_days = 7\n").unwrap();
+        assert_eq!(config.policy.no_touch_accept_days, 7);
+        // The policy of dialogs is as it was.
+        assert_eq!(config.policy.refuse, [Refuse::NoDialog]);
+        assert!(toml::from_str::<Config>("[policy]\nno_touch_accept_days = -1\n").is_err());
     }
 }

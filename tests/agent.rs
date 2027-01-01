@@ -14,10 +14,12 @@ use ssh_key::{PrivateKey, Signature};
 use tempfile::TempDir;
 use tokio::process::Command;
 use yubihelper::agent::{self, Agent, Refuse, Settings};
+use yubihelper::consent;
 use yubihelper::i18n::Lang;
-use yubihelper::pin::PinEntry;
+use yubihelper::pin::{Pin, PinEntry};
 use yubihelper::prompt::Dialog;
 use yubihelper::token::{Attendant, KeyInfo, Stage, Token, TokenError, TouchPolicy};
+use yubihelper::upstream::Upstream;
 
 const KEY_COMMENT: &str = "software test key";
 
@@ -50,7 +52,17 @@ struct SoftToken {
     signatures: AtomicUsize,
     /// How many times the token was told to forget the PIN.
     forgets: AtomicUsize,
+    /// The user said that this key may sign without a touch unasked.
+    accepted: AtomicBool,
+    /// How many times the token was told so.
+    accepts: AtomicUsize,
+    /// PINs the token was given with such a word in a terminal.
+    accept_pins: std::sync::Mutex<Vec<String>>,
 }
+
+/// For how many days the stand-in token keeps the user's "do not ask me
+/// again". Not the default of the program, to tell the two apart.
+const ACCEPTANCE_DAYS: u32 = 30;
 
 impl Token for SoftToken {
     fn keys(&self) -> Result<Vec<KeyInfo>, TokenError> {
@@ -94,6 +106,11 @@ impl Token for SoftToken {
                 return Err(TokenError::NotTouched);
             }
             self.signatures.fetch_add(1, Ordering::SeqCst);
+            // The user's "do not ask me again" comes with the signature.
+            if attendant.accepts_untouched() {
+                self.accepts.fetch_add(1, Ordering::SeqCst);
+                self.accepted.store(true, Ordering::SeqCst);
+            }
             self.key
                 .try_sign(data)
                 .map_err(|e| TokenError::Device(e.to_string()))
@@ -106,6 +123,27 @@ impl Token for SoftToken {
 
     fn forget(&self) {
         self.forgets.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn asks_before(&self, _key: &KeyData) -> bool {
+        self.touch.signs_untouched() && !self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn acceptance_days(&self) -> u32 {
+        ACCEPTANCE_DAYS
+    }
+
+    fn accept_with_pin(&self, key: &KeyData, pin: &Pin) -> Result<(), TokenError> {
+        if key != self.key.public_key().key_data() {
+            return Err(TokenError::UnknownKey);
+        }
+        self.accept_pins.lock().unwrap().push(pin.to_string());
+        if pin.as_str() != TYPED_PIN {
+            return Err(TokenError::Device("wrong PIN, 2 tries left".into()));
+        }
+        self.accepts.fetch_add(1, Ordering::SeqCst);
+        self.accepted.store(true, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -153,6 +191,45 @@ impl Harness {
         refuse: Vec<Refuse>,
         with_dialog: bool,
     ) -> Self {
+        Self::start_full(
+            pin_wait,
+            touch,
+            touch_wait,
+            behaviour,
+            refuse,
+            with_dialog,
+            false,
+        )
+        .await
+    }
+
+    /// An agent that can ask the user a question, as the real one can: the
+    /// stand-in for that dialog writes its text to `asked.<pid>` and what
+    /// `YKH_ACCEPT` said to `asked-accept.<pid>`. It ends with the status
+    /// the file `answer` holds, zero without the file; `stay` in the file
+    /// keeps it open.
+    async fn start_asking(touch: TouchPolicy, touch_wait: Duration, refuse: Vec<Refuse>) -> Self {
+        Self::start_full(
+            Duration::ZERO,
+            touch,
+            touch_wait,
+            DialogBehaviour::Stay,
+            refuse,
+            true,
+            true,
+        )
+        .await
+    }
+
+    async fn start_full(
+        pin_wait: Duration,
+        touch: TouchPolicy,
+        touch_wait: Duration,
+        behaviour: DialogBehaviour,
+        refuse: Vec<Refuse>,
+        with_dialog: bool,
+        asking: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
 
@@ -175,6 +252,9 @@ impl Harness {
             overlaps: AtomicUsize::new(0),
             signatures: AtomicUsize::new(0),
             forgets: AtomicUsize::new(0),
+            accepted: AtomicBool::new(false),
+            accepts: AtomicUsize::new(0),
+            accept_pins: std::sync::Mutex::new(Vec::new()),
         });
         // From here on the private key exists only inside the token.
         std::fs::remove_file(path("key")).unwrap();
@@ -218,7 +298,24 @@ impl Harness {
         };
         let socket = path("agent.sock");
         let listener = agent::bind(&socket).unwrap();
-        let agent = Agent::new(token.clone(), settings);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$YKH_TEXT\" > '{dir}/asked.'$$\n\
+             printf '%s' \"$YKH_ACCEPT\" > '{dir}/asked-accept.'$$\n\
+             answer=$(cat '{dir}/answer' 2>/dev/null || echo 0)\n\
+             if [ \"$answer\" = stay ]; then exec sleep 60; fi\nexit \"$answer\"\n",
+            dir = dir.path().display()
+        );
+        std::fs::write(path("question"), script).unwrap();
+        std::fs::set_permissions(path("question"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let upstream = Upstream {
+            dialog: Dialog::new(vec![
+                "/bin/sh".to_string(),
+                path("question").to_string_lossy().into_owned(),
+            ])
+            .filter(|_| asking),
+            ..Upstream::off()
+        };
+        let agent = Agent::with_upstream(token.clone(), settings, upstream);
         tokio::spawn(agent.clone().serve(listener));
         Self {
             dir,
@@ -269,6 +366,16 @@ impl Harness {
 
     /// Texts and process ids of the dialogs shown so far.
     fn dialogs(&self) -> Vec<(u32, String)> {
+        self.records("shown.")
+    }
+
+    /// Texts and process ids of the questions asked so far.
+    fn questions(&self) -> Vec<(u32, String)> {
+        self.records("asked.")
+    }
+
+    /// What the files `<prefix><pid>` hold, by the process that wrote them.
+    fn records(&self, prefix: &str) -> Vec<(u32, String)> {
         let mut shown: Vec<_> = std::fs::read_dir(self.dir.path())
             .unwrap()
             .filter_map(|entry| {
@@ -276,7 +383,7 @@ impl Harness {
                 let pid = path
                     .file_name()?
                     .to_str()?
-                    .strip_prefix("shown.")?
+                    .strip_prefix(prefix)?
                     .parse()
                     .ok()?;
                 Some((pid, std::fs::read_to_string(path).ok()?))
@@ -284,6 +391,11 @@ impl Harness {
             .collect();
         shown.sort();
         shown
+    }
+
+    /// How the stand-in for the question answers from now on.
+    fn answer(&self, status: &str) {
+        std::fs::write(self.path("answer"), status).unwrap();
     }
 }
 
@@ -2207,4 +2319,587 @@ async fn lock_makes_the_token_forget_the_pin() {
     harness.agent.session_locked();
 
     assert_eq!(harness.token.forgets.load(Ordering::SeqCst), 1);
+}
+
+/// What the question dialog ends with for "OK" with the box ticked.
+const YES_FOR_GOOD: &str = "4";
+/// And for "Cancel".
+const NO: &str = "1";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_that_never_waits_for_a_touch_asks_before_it_signs() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+
+    let questions = harness.questions();
+    assert_eq!(questions.len(), 1, "one question per signature");
+    let text = &questions[0].1;
+    assert!(
+        text.contains("ОПАСНО: этот ключ подписывает без касания"),
+        "{text}"
+    );
+    assert!(text.contains(KEY_COMMENT), "the key is named: {text}");
+    assert!(
+        text.contains("ssh-keygen -Y sign"),
+        "the client is named: {text}"
+    );
+    // The dialog is told to offer "do not ask me again", and for how many
+    // days the token keeps that answer.
+    assert_eq!(harness.records("asked-accept.")[0].1, "30");
+    // A plain yes is for this once.
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+    assert!(harness.dialogs().is_empty(), "no touch dialog: no touch");
+
+    run(&mut harness.sign_command("second"))
+        .await
+        .expect("signing succeeds");
+    assert_eq!(harness.questions().len(), 2, "asked again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_to_the_question_keeps_the_key_from_signing() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    harness.answer(NO);
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect_err("refused");
+    assert_eq!(harness.questions().len(), 1);
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert!(!harness.path("message.sig").exists());
+    // The question comes before the PIN: a no costs no PIN.
+    assert!(pin_dialogs(&harness).is_empty());
+    assert!(harness.token.pins.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn question_comes_before_the_pin_and_a_yes_goes_on_to_it() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert_eq!(harness.questions().len(), 1);
+    assert_eq!(pin_dialogs(&harness).len(), 1);
+    assert_eq!(*harness.token.pins.lock().unwrap(), [TYPED_PIN]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yes_for_good_is_recorded_and_the_key_is_not_asked_about_again() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    harness.answer(YES_FOR_GOOD);
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+    assert_eq!(harness.questions().len(), 1);
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 1);
+
+    // Whatever the dialog would say now, it is not shown.
+    harness.answer(NO);
+    run(&mut harness.sign_command("second"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("second").await);
+    assert_eq!(harness.questions().len(), 1, "not asked again");
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_that_remembers_a_touch_asks_and_then_shows_the_touch_dialog() {
+    let harness = Harness::start_asking(
+        TouchPolicy::Cached,
+        Duration::from_millis(700),
+        vec![Refuse::NoDialog],
+    )
+    .await;
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+
+    let questions = harness.questions();
+    assert_eq!(questions.len(), 1);
+    assert!(
+        questions[0]
+            .1
+            .contains("ОПАСНО: 15 секунд после касания этот ключ подписывает без него"),
+        "{}",
+        questions[0].1
+    );
+    // The key then waited for a touch: the dialog for that came too.
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1);
+    assert!(dialogs[0].1.contains("Коснись ключа"), "{}", dialogs[0].1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accepted_key_that_remembers_a_touch_still_shows_the_touch_dialog() {
+    let harness = Harness::start_asking(
+        TouchPolicy::Cached,
+        Duration::from_millis(700),
+        vec![Refuse::NoDialog],
+    )
+    .await;
+    harness.token.accepted.store(true, Ordering::SeqCst);
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.questions().is_empty());
+    assert_eq!(harness.dialogs().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_that_needs_a_touch_or_does_not_say_is_not_asked_about() {
+    for touch in [TouchPolicy::Always, TouchPolicy::Unknown] {
+        let harness =
+            Harness::start_asking(touch, Duration::from_millis(300), vec![Refuse::NoDialog]).await;
+        // Were it asked, the answer would be a no.
+        harness.answer(NO);
+        write_public_key(&harness);
+
+        run(&mut harness.sign_command("message"))
+            .await
+            .expect("signing succeeds");
+        assert!(harness.questions().is_empty(), "{touch:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn question_that_cannot_be_shown_refuses_the_signature() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    // The status of a dialog that found no display.
+    harness.answer("3");
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect_err("refused");
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn question_that_cannot_be_shown_refuses_whatever_the_policy_of_dialogs() {
+    // Without "no-dialog" a touch dialog that cannot be shown is done
+    // without. The question is not: with it gone, the key would sign for
+    // whoever asks.
+    let harness = Harness::start_asking(TouchPolicy::Never, Duration::ZERO, Vec::new()).await;
+    harness.answer("3");
+    write_public_key(&harness);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect_err("refused");
+    assert_eq!(harness.questions().len(), 1, "the question was tried");
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_against_keys_without_touch_hides_them_and_refuses_to_sign() {
+    for touch in [TouchPolicy::Never, TouchPolicy::Cached] {
+        let harness = Harness::start_asking(
+            touch,
+            Duration::ZERO,
+            vec![Refuse::NoDialog, Refuse::NoTouch],
+        )
+        .await;
+        // Even a key the user had accepted before.
+        harness.token.accepted.store(true, Ordering::SeqCst);
+        write_public_key(&harness);
+
+        // `ssh-add -L` fails when the agent has no keys, and says so.
+        let listed = run(harness.command("ssh-add").arg("-L")).await;
+        let listed = listed.expect_err("no keys");
+        assert!(
+            !listed.contains(KEY_COMMENT) && !listed.contains("ssh-ed25519 "),
+            "{touch:?}: {listed}"
+        );
+
+        run(&mut harness.sign_command("message"))
+            .await
+            .expect_err("refused");
+        assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+        assert!(harness.questions().is_empty(), "{touch:?}: nothing to ask");
+        assert!(pin_dialogs(&harness).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_against_keys_without_touch_leaves_the_other_keys_alone() {
+    for touch in [TouchPolicy::Always, TouchPolicy::Unknown] {
+        let harness = Harness::start_asking(
+            touch,
+            Duration::from_millis(300),
+            vec![Refuse::NoDialog, Refuse::NoTouch],
+        )
+        .await;
+        write_public_key(&harness);
+
+        let listed = run(harness.command("ssh-add").arg("-L")).await.unwrap();
+        assert!(listed.contains(KEY_COMMENT), "{touch:?}: {listed}");
+        run(&mut harness.sign_command("message"))
+            .await
+            .expect("signing succeeds");
+        assert!(harness.signature_is_valid("message").await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_takes_the_question_about_touch_off_the_screen() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    harness.answer("stay");
+    write_public_key(&harness);
+
+    let mut command = harness.sign_command("message");
+    let client = tokio::spawn(async move { run(&mut command).await });
+    eventually("the question is asked", || harness.questions().len() == 1).await;
+    let question = harness.questions()[0].0;
+    assert!(process_is_alive(question));
+
+    let locked_at = Instant::now();
+    harness.agent.session_locked();
+
+    client.await.unwrap().expect_err("refused");
+    assert!(
+        locked_at.elapsed() < Duration::from_secs(2),
+        "the refusal took {:?}",
+        locked_at.elapsed()
+    );
+    eventually("the question is closed", || !process_is_alive(question)).await;
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_that_goes_away_takes_the_question_about_touch_with_it() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    harness.answer("stay");
+    write_public_key(&harness);
+
+    let mut client = harness
+        .sign_command("message")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the question is asked", || harness.questions().len() == 1).await;
+    let question = harness.questions()[0].0;
+
+    client.kill().await.unwrap();
+    eventually("the question is closed", || !process_is_alive(question)).await;
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    // The next request is not kept waiting behind it.
+    harness.answer("0");
+    run(&mut harness.sign_command("second"))
+        .await
+        .expect("signing succeeds");
+}
+
+/// A client need not list the keys before it asks for a signature: hiding
+/// a key is not what refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_that_knows_a_hidden_key_gets_no_signature_with_it() {
+    for touch in [TouchPolicy::Never, TouchPolicy::Cached] {
+        let harness = Harness::start_asking(
+            touch,
+            Duration::ZERO,
+            vec![Refuse::NoDialog, Refuse::NoTouch],
+        )
+        .await;
+        harness.token.accepted.store(true, Ordering::SeqCst);
+
+        let message = sign_message(&harness, b"some data");
+        let mut client = RawClient::connect(&harness).await;
+        assert_eq!(
+            client.request(&message).await,
+            SSH_AGENT_FAILURE,
+            "{touch:?}"
+        );
+        assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+        assert!(harness.questions().is_empty());
+    }
+
+    // The same request without that policy is signed.
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    harness.token.accepted.store(true, Ordering::SeqCst);
+    let message = sign_message(&harness, b"some data");
+    let mut client = RawClient::connect(&harness).await;
+    assert_eq!(client.request(&message).await, SSH_AGENT_SIGN_RESPONSE);
+}
+
+/// `yubihelper accept`: what the command sends the agent from a terminal.
+async fn accept_in_terminal(
+    harness: &Harness,
+    fingerprint: &str,
+    pin: &str,
+) -> std::io::Result<(bool, String)> {
+    let (socket, fingerprint, pin) = (
+        harness.socket.clone(),
+        fingerprint.to_string(),
+        Pin::new(pin.to_string()),
+    );
+    tokio::task::spawn_blocking(move || consent::tell_agent(&socket, &fingerprint, &pin))
+        .await
+        .unwrap()
+}
+
+fn fingerprint_of(harness: &Harness) -> String {
+    harness
+        .token
+        .key
+        .public_key()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn word_given_in_a_terminal_with_the_pin_ends_the_question() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    // Whatever the dialog would say, it is not to be needed.
+    harness.answer("3");
+    write_public_key(&harness);
+
+    let (recorded, line) = accept_in_terminal(&harness, "", TYPED_PIN).await.unwrap();
+    assert!(recorded, "{line}");
+    // The user is told which key and for how long.
+    assert!(line.contains(KEY_COMMENT), "{line}");
+    assert!(line.contains("30 days"), "{line}");
+    assert_eq!(*harness.token.accept_pins.lock().unwrap(), [TYPED_PIN]);
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 1);
+    // The word is no signature for anybody.
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+    assert!(harness.questions().is_empty(), "not asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_pin_in_a_terminal_records_no_word() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    write_public_key(&harness);
+
+    let (recorded, line) = accept_in_terminal(&harness, "", "000000").await.unwrap();
+    assert!(!recorded);
+    assert!(line.contains("wrong PIN"), "{line}");
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert_eq!(harness.questions().len(), 1, "still asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn word_in_a_terminal_names_the_key_by_its_fingerprint() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Cached, Duration::ZERO, vec![Refuse::NoDialog]).await;
+
+    // Another key: nothing is recorded, and the PIN does not reach the
+    // device, where a wrong one would cost a try.
+    let other = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let (recorded, line) = accept_in_terminal(&harness, other, TYPED_PIN)
+        .await
+        .unwrap();
+    assert!(!recorded);
+    assert!(line.contains("fingerprint"), "{line}");
+    assert!(harness.token.accept_pins.lock().unwrap().is_empty());
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+
+    let (recorded, line) = accept_in_terminal(&harness, &fingerprint_of(&harness), TYPED_PIN)
+        .await
+        .unwrap();
+    assert!(recorded, "{line}");
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn there_is_no_word_to_give_about_a_key_that_waits_for_a_touch() {
+    for touch in [TouchPolicy::Always, TouchPolicy::Unknown] {
+        let harness = Harness::start_asking(touch, Duration::ZERO, vec![Refuse::NoDialog]).await;
+
+        for fingerprint in [String::new(), fingerprint_of(&harness)] {
+            let (recorded, line) = accept_in_terminal(&harness, &fingerprint, TYPED_PIN)
+                .await
+                .unwrap();
+            assert!(!recorded, "{touch:?}: {line}");
+            assert!(line.contains("without a touch"), "{touch:?}: {line}");
+        }
+        assert!(harness.token.accept_pins.lock().unwrap().is_empty());
+        assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_against_keys_without_touch_takes_no_word_about_them() {
+    let harness = Harness::start_asking(
+        TouchPolicy::Never,
+        Duration::ZERO,
+        vec![Refuse::NoDialog, Refuse::NoTouch],
+    )
+    .await;
+
+    let (recorded, line) = accept_in_terminal(&harness, "", TYPED_PIN).await.unwrap();
+    assert!(!recorded);
+    assert!(line.contains("no-touch"), "{line}");
+    assert!(harness.token.accept_pins.lock().unwrap().is_empty());
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+}
+
+/// The first message of `yubihelper accept`: which key.
+fn ask_message(fingerprint: &str) -> Vec<u8> {
+    let mut message = vec![SSH_AGENTC_EXTENSION];
+    put_string(&mut message, consent::EXTENSION.as_bytes());
+    message.push(0);
+    put_string(&mut message, fingerprint.as_bytes());
+    message
+}
+
+/// Its second message: the PIN.
+fn pin_message(pin: &str) -> Vec<u8> {
+    let mut message = vec![SSH_AGENTC_EXTENSION];
+    put_string(&mut message, consent::EXTENSION.as_bytes());
+    message.push(1);
+    put_string(&mut message, pin.as_bytes());
+    message
+}
+
+const SSH_AGENT_EXTENSION_RESPONSE: u8 = 29;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn word_about_a_key_is_not_taken_over_a_connection_ssh_forwards() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+    let host = trusted_host(&harness, "jump.example.com").await;
+
+    // The same messages over a connection nobody announced a session on
+    // are taken: the refusals below are of the connection.
+    let mut plain = RawClient::connect(&harness).await;
+    assert_eq!(
+        plain.request(&ask_message("")).await,
+        SSH_AGENT_EXTENSION_RESPONSE
+    );
+    assert_eq!(
+        plain.request(&pin_message("000000")).await,
+        SSH_AGENT_EXTENSION_RESPONSE
+    );
+    assert_eq!(*harness.token.accept_pins.lock().unwrap(), ["000000"]);
+
+    let mut forwarded = RawClient::connect(&harness).await;
+    assert_eq!(
+        forwarded.bind(&host, b"session", true).await,
+        SSH_AGENT_SUCCESS
+    );
+    assert_eq!(forwarded.request(&ask_message("")).await, SSH_AGENT_FAILURE);
+    assert_eq!(
+        forwarded.request(&pin_message(TYPED_PIN)).await,
+        SSH_AGENT_FAILURE
+    );
+
+    // Nor when the session is announced between the question and the PIN.
+    let mut later = RawClient::connect(&harness).await;
+    assert_eq!(
+        later.request(&ask_message("")).await,
+        SSH_AGENT_EXTENSION_RESPONSE
+    );
+    assert_eq!(later.bind(&host, b"other", true).await, SSH_AGENT_SUCCESS);
+    assert_eq!(
+        later.request(&pin_message(TYPED_PIN)).await,
+        SSH_AGENT_FAILURE
+    );
+
+    // The PIN did not reach the key: a host cannot spend the tries.
+    assert_eq!(*harness.token.accept_pins.lock().unwrap(), ["000000"]);
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pin_is_taken_once_for_the_key_that_was_asked_about_on_the_connection() {
+    let harness =
+        Harness::start_asking(TouchPolicy::Never, Duration::ZERO, vec![Refuse::NoDialog]).await;
+
+    // No key was asked about on this connection.
+    let mut client = RawClient::connect(&harness).await;
+    assert_eq!(
+        client.request(&pin_message(TYPED_PIN)).await,
+        SSH_AGENT_FAILURE
+    );
+    // Another connection asking does not make up for it.
+    let mut other = RawClient::connect(&harness).await;
+    assert_eq!(
+        other.request(&ask_message("")).await,
+        SSH_AGENT_EXTENSION_RESPONSE
+    );
+    assert_eq!(
+        client.request(&pin_message(TYPED_PIN)).await,
+        SSH_AGENT_FAILURE
+    );
+    assert!(harness.token.accept_pins.lock().unwrap().is_empty());
+
+    // One question is good for one PIN: a second try asks again.
+    assert_eq!(
+        other.request(&pin_message("000000")).await,
+        SSH_AGENT_EXTENSION_RESPONSE
+    );
+    assert_eq!(
+        other.request(&pin_message(TYPED_PIN)).await,
+        SSH_AGENT_FAILURE
+    );
+    assert_eq!(*harness.token.accept_pins.lock().unwrap(), ["000000"]);
+    assert_eq!(harness.token.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_gets_no_signature_over_what_a_record_of_the_users_word_signs() {
+    let harness = Harness::start(TouchPolicy::Always, Duration::ZERO, DialogBehaviour::Stay).await;
+    let key = harness.token.key.public_key().key_data().clone();
+    let mut client = RawClient::connect(&harness).await;
+
+    // The very words of a record, and anything that starts like one.
+    let record = consent::message(12345678, "9a", &key, u64::MAX);
+    let mut longer = consent::PREFIX.to_vec();
+    longer.extend_from_slice(b"anything");
+    for data in [record.as_slice(), consent::PREFIX, longer.as_slice()] {
+        assert_eq!(
+            client.request(&sign_message(&harness, data)).await,
+            SSH_AGENT_FAILURE
+        );
+    }
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert!(harness.dialogs().is_empty(), "the key is not asked");
+
+    // Other data is signed for the same client.
+    assert_eq!(
+        client.request(&sign_message(&harness, b"yubihelper")).await,
+        SSH_AGENT_SIGN_RESPONSE
+    );
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 1);
 }

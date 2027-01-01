@@ -12,6 +12,15 @@
 //! [yubikey.12345678.keys]
 //! 9a = "prod"
 //! ```
+//!
+//! The same file keeps what else the user said about a key in a dialog:
+//! that a key which signs without a touch may do so unasked.
+//!
+//! ```toml
+//! [yubikey.12345678.no_touch_accepted.9c]
+//! until = 1806537600
+//! signature = "AAAAE2VjZHNh..."
+//! ```
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -20,6 +29,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::consent::Record;
 use crate::locked;
 
 /// The longest alias, in characters. It has to fit a line of a dialog next
@@ -62,6 +72,11 @@ struct Device {
     /// By the slot, written as in the configuration: "9a".
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     keys: BTreeMap<String, String>,
+    /// The keys that sign without a touch and that the user is no longer
+    /// asked about: by the slot, what the key itself signed about it, see
+    /// `consent`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    no_touch_accepted: BTreeMap<String, Record>,
 }
 
 pub struct Aliases {
@@ -183,6 +198,35 @@ impl Aliases {
         if device != Device::default() {
             known.yubikey.insert(serial, device);
         }
+        match &self.file {
+            Some(file) => write(file, &known),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Aliases {
+    /// What is recorded of the user's word that the key in `slot` of the
+    /// device `serial` may sign without a touch unasked. Whether it holds
+    /// is for `consent` to say: the file may be written by anyone.
+    pub fn accepted(&self, serial: u32, slot: &str) -> Option<Record> {
+        locked(&self.known)
+            .yubikey
+            .get(&serial.to_string())
+            .and_then(|device| device.no_touch_accepted.get(slot))
+            .cloned()
+    }
+
+    /// Keeps that record and writes the file. It is kept from now on even
+    /// when the file could not be written.
+    pub fn accept(&self, serial: u32, slot: &str, record: Record) -> io::Result<()> {
+        let mut known = locked(&self.known);
+        known
+            .yubikey
+            .entry(serial.to_string())
+            .or_default()
+            .no_touch_accepted
+            .insert(slot.to_owned(), record);
         match &self.file {
             Some(file) => write(file, &known),
             None => Ok(()),
@@ -386,5 +430,84 @@ mod tests {
         let aliases = Aliases::load(&blocker.join("aliases.toml"));
         assert!(aliases.set(DEVICE, "9a", &names("work", "prod")).is_err());
         assert_eq!(aliases.label(DEVICE, "9a"), "work: prod");
+    }
+
+    fn word(until: u64) -> Record {
+        Record {
+            until,
+            signature: "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=".to_string(),
+        }
+    }
+
+    #[test]
+    fn nothing_is_recorded_of_a_key_until_it_is_accepted() {
+        let aliases = Aliases::in_memory();
+        assert_eq!(aliases.accepted(DEVICE, "9c"), None);
+        aliases.accept(DEVICE, "9c", word(1_806_537_600)).unwrap();
+        assert_eq!(aliases.accepted(DEVICE, "9c"), Some(word(1_806_537_600)));
+        // Of that slot of that device, and of no other.
+        assert_eq!(aliases.accepted(DEVICE, "9a"), None);
+        assert_eq!(aliases.accepted(87654321, "9c"), None);
+    }
+
+    #[test]
+    fn later_record_takes_the_place_of_the_earlier_one() {
+        let aliases = Aliases::in_memory();
+        aliases.accept(DEVICE, "9c", word(1)).unwrap();
+        aliases.accept(DEVICE, "9c", word(2)).unwrap();
+        assert_eq!(aliases.accepted(DEVICE, "9c"), Some(word(2)));
+    }
+
+    #[test]
+    fn acceptance_is_kept_in_the_file_and_read_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("aliases.toml");
+        Aliases::load(&file)
+            .accept(DEVICE, "9c", word(1_806_537_600))
+            .unwrap();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let read: toml::Table = toml::from_str(&text).unwrap();
+        let kept = &read["yubikey"]["12345678"]["no_touch_accepted"]["9c"];
+        assert_eq!(kept["until"].as_integer(), Some(1_806_537_600));
+        assert_eq!(
+            kept["signature"].as_str(),
+            Some("AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=")
+        );
+        assert_eq!(
+            Aliases::load(&file).accepted(DEVICE, "9c"),
+            Some(word(1_806_537_600))
+        );
+    }
+
+    #[test]
+    fn aliases_and_acceptance_do_not_wipe_each_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("aliases.toml");
+        let aliases = Aliases::load(&file);
+        aliases.set(DEVICE, "9c", &names("work", "prod")).unwrap();
+        aliases.accept(DEVICE, "9c", word(7)).unwrap();
+        aliases.set(DEVICE, "9c", &names("office", "")).unwrap();
+
+        let again = Aliases::load(&file);
+        assert_eq!(again.accepted(DEVICE, "9c"), Some(word(7)));
+        assert_eq!(again.label(DEVICE, "9c"), "office PIV 9c");
+        // Taking every alias away leaves the acceptance where it is.
+        again.set(DEVICE, "9c", &names("", "")).unwrap();
+        assert_eq!(Aliases::load(&file).accepted(DEVICE, "9c"), Some(word(7)));
+    }
+
+    /// A line somebody wrote where a record should be: the aliases next to
+    /// it are still read.
+    #[test]
+    fn file_with_a_bare_word_in_place_of_a_record_is_not_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("aliases.toml");
+        std::fs::write(
+            &file,
+            "[yubikey.12345678.no_touch_accepted]\n9c = \"SHA256:abc\"\n",
+        )
+        .unwrap();
+        assert_eq!(Aliases::load(&file).accepted(DEVICE, "9c"), None);
     }
 }

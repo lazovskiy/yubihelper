@@ -1629,3 +1629,290 @@ fn draw_aliases_for_inspection() {
             .expect("saving the picture");
     }
 }
+
+const ACCEPT_BOX: &str = "Принимаю риск, не спрашивать 90 дн.";
+
+/// The question about a key that signs without a touch: it has the box
+/// "do not ask me again". On screen for a second, as `question_on_screen`.
+fn question_with_the_box() -> Harness<'static, State> {
+    let view = question_view();
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(0.25)
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::with_acceptance(90),
+        );
+    harness.run_steps(4);
+    harness
+}
+
+#[test]
+fn box_is_in_the_question_that_asks_for_it_and_in_no_other_dialog() {
+    let harness = question_with_the_box();
+    assert!(harness.query_by_label(ACCEPT_BOX).is_some());
+
+    assert!(question_on_screen().query_by_label(ACCEPT_BOX).is_none());
+    for kind in [Kind::Touch, Kind::Pin] {
+        let mut harness = dialog(kind);
+        harness.run();
+        assert!(harness.query_by_label(ACCEPT_BOX).is_none(), "{kind:?}");
+    }
+}
+
+/// The box says for how long the answer holds.
+#[test]
+fn box_says_for_how_many_days_it_holds() {
+    let view = question_view();
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::with_acceptance(7),
+        );
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Принимаю риск, не спрашивать 7 дн.")
+            .is_some()
+    );
+    assert!(harness.query_by_label(ACCEPT_BOX).is_none());
+}
+
+/// A box the state asks for is of a question alone: a touch or PIN dialog
+/// given that state by mistake does not grow one.
+#[test]
+fn only_a_question_shows_the_box() {
+    for kind in [Kind::Touch, Kind::Pin] {
+        let view = view(kind);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+            .build_ui_state(
+                move |ui, state| {
+                    draw(ui, &view, state);
+                },
+                State::with_acceptance(90),
+            );
+        harness.run();
+        assert!(harness.query_by_label(ACCEPT_BOX).is_none(), "{kind:?}");
+    }
+}
+
+#[test]
+fn yes_without_the_box_is_a_yes_for_this_once() {
+    let mut harness = question_with_the_box();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+#[test]
+fn yes_with_the_box_ticked_is_a_yes_for_good() {
+    let mut harness = question_with_the_box();
+    harness.get_by_label(ACCEPT_BOX).click();
+    harness.run();
+    assert_eq!(harness.state().outcome, None, "the box answers nothing");
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::AllowedForGood));
+}
+
+#[test]
+fn box_that_is_ticked_and_cleared_again_counts_for_nothing() {
+    let mut harness = question_with_the_box();
+    harness.get_by_label(ACCEPT_BOX).click();
+    harness.run();
+    harness.get_by_label(ACCEPT_BOX).click();
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+}
+
+#[test]
+fn no_with_the_box_ticked_is_still_a_no() {
+    let mut harness = question_with_the_box();
+    harness.get_by_label(ACCEPT_BOX).click();
+    harness.run();
+    harness.get_by_label("Отмена").click();
+    harness.run();
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+
+    let mut harness = question_with_the_box();
+    harness.get_by_label(ACCEPT_BOX).click();
+    harness.run();
+    press(&mut harness, Key::Escape);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+/// As in every question: a lone Enter, most likely meant for another
+/// window, refuses.
+#[test]
+fn enter_alone_refuses_the_question_with_the_box() {
+    let mut harness = question_with_the_box();
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+/// Tab goes from "Cancel" to the box, then to "OK", then back.
+#[test]
+fn tab_goes_over_the_box_on_its_way_to_ok() {
+    // One Tab: the box. Enter there answers nothing.
+    let mut harness = question_with_the_box();
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, None);
+
+    // Two: "OK".
+    let mut harness = question_with_the_box();
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Allowed));
+
+    // Three: "Cancel" again.
+    let mut harness = question_with_the_box();
+    for _ in 0..3 {
+        press(&mut harness, Key::Tab);
+    }
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn box_is_ticked_from_the_keyboard_with_the_space_bar() {
+    let mut harness = question_with_the_box();
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().outcome, None, "the box answers nothing");
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.state().outcome, Some(Outcome::AllowedForGood));
+}
+
+/// The space bar is for the box alone: on a button it neither answers nor
+/// ticks anything.
+#[test]
+fn space_bar_away_from_the_box_does_nothing() {
+    let mut harness = question_with_the_box();
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().outcome, None);
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Tab);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().outcome, None);
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        harness.state().outcome,
+        Some(Outcome::Allowed),
+        "the box was not ticked"
+    );
+}
+
+/// The box is no way around the half second in which a question takes no
+/// yes.
+#[test]
+fn box_does_not_let_a_yes_through_in_the_first_half_second() {
+    let view = question_view();
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(WIDTH, 420.0) + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(0.01)
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::with_acceptance(90),
+        );
+    harness.key_press(Key::Tab);
+    harness.step();
+    harness.key_press(Key::Space);
+    harness.step();
+    harness.key_press(Key::Tab);
+    harness.step();
+    harness.key_press(Key::Enter);
+    harness.run_steps(20);
+    assert_eq!(harness.state().outcome, None);
+}
+
+/// The box and the two buttons share a row: in a window of the size the
+/// dialog asks for they do not run into each other.
+#[test]
+fn box_and_buttons_fit_the_row_of_a_short_question() {
+    let view = View {
+        kind: Kind::Confirm,
+        ..lines("Разрешить ключ?\n\nКлюч: a")
+    };
+    // The size the dialog asks for, as the window is given it: what
+    // `draw` returns once the layout has settled.
+    let wanted = Rc::new(Cell::new(egui::Vec2::ZERO));
+    let build = |size: egui::Vec2| {
+        let view = view.clone();
+        let wanted = wanted.clone();
+        let mut harness = Harness::builder()
+            .with_size(size + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+            .build_ui_state(
+                move |ui, state| wanted.set(draw(ui, &view, state)),
+                State::with_acceptance(90),
+            );
+        harness.run();
+        harness
+    };
+    build(egui::Vec2::new(WIDTH, 420.0));
+    let harness = build(wanted.get());
+
+    let the_box = harness.get_by_label(ACCEPT_BOX).rect();
+    let cancel = harness.get_by_label("Отмена").rect();
+    let ok = harness.get_by_label("OK").rect();
+    assert!(
+        the_box.right() < cancel.left() && cancel.right() < ok.left(),
+        "box {the_box:?}, cancel {cancel:?}, ok {ok:?}"
+    );
+    // The label of the box is on one line, as tall as the buttons at most.
+    assert!(
+        the_box.height() <= cancel.height(),
+        "box {the_box:?}, cancel {cancel:?}"
+    );
+}
+
+/// Not a check: draws the question with the box to a PNG file for a human
+/// to look at. Runs only when `YKH_SNAPSHOT_DIR` names a directory.
+#[test]
+fn draw_question_with_the_box_for_inspection() {
+    let Some(dir) = std::env::var_os("YKH_SNAPSHOT_DIR") else {
+        return;
+    };
+    let view = View {
+        body: "Разрешить использовать ключ YubiKey #12345678 PIV 9c?\n\
+               ОПАСНО: этот ключ подписывает без касания\n\
+               Подпись тогда получит любая ваша программа, и ключ не мигнёт. Ей мешает только \
+               этот вопрос. Надёжнее ключ, созданный с политикой касания «always».\n\
+               \n\
+               Кто:  ssh db (pid 41202)\n\
+               Куда: root@db.example.com\n\
+               Ключ: YubiKey #12345678 PIV 9c (SHA256:def)"
+            .to_string(),
+        ..question_view()
+    };
+    let size = measure(&view, None);
+    let mut harness = Harness::builder()
+        .with_size(size + egui::Vec2::splat(2.0 * HARNESS_MARGIN))
+        .with_step_dt(0.25)
+        .wgpu()
+        .build_ui_state(
+            move |ui, state| {
+                draw(ui, &view, state);
+            },
+            State::with_acceptance(90),
+        );
+    harness.run_steps(4);
+    harness.get_by_label(ACCEPT_BOX).click();
+    harness.run();
+    let image = harness.render().expect("rendering");
+    image
+        .save(std::path::Path::new(&dir).join("question-with-the-box.png"))
+        .expect("saving the picture");
+}

@@ -151,8 +151,10 @@ A dialog with the same three emoji appears. Read it, then touch the key.
 ## Good to know
 
 - **The key enforces the touch, not the agent.** Generate the key with touch
-  policy `always`. A key with policy `never` signs without a touch, with any
-  agent.
+  policy `always`. A key with policy `never` or `cached` can sign without a
+  touch, with any agent. yubihelper asks you before such a key signs, until
+  you tick "I accept the risk, don't ask me again for 90 days". See
+  [Keys that sign without a touch](USAGE.md#keys-that-sign-without-a-touch).
 - **You cannot interrupt a key that waits for a touch.** After "Cancel" the
   client is refused at once, but the key stays busy for about 15 seconds.
 - **Supported keys on the YubiKey:** RSA 1024/2048 and ECDSA P-256/P-384.

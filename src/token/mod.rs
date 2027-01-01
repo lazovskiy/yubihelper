@@ -21,8 +21,18 @@ pub enum TouchPolicy {
     Never,
     /// Every signature waits for a touch.
     Always,
-    /// Cached policy or a device that does not report it: a touch may be needed.
+    /// A touch is remembered for 15 seconds: within them the key signs
+    /// without another one.
+    Cached,
+    /// The device does not report the policy: a touch may be needed.
     Unknown,
+}
+
+impl TouchPolicy {
+    /// Whether the key can sign with nobody touching it at that moment.
+    pub fn signs_untouched(self) -> bool {
+        matches!(self, Self::Never | Self::Cached)
+    }
 }
 
 /// Points of no return inside [`Token::sign`].
@@ -68,6 +78,13 @@ pub trait Attendant {
     /// Asks the user for the PIN. `request` says what it is for, `error`
     /// what was wrong with the previous attempt.
     fn pin(&mut self, request: &str, error: Option<&str>) -> Result<Pin, TokenError>;
+
+    /// Whether the user said, when asked about this request, that the key
+    /// may from now on sign without a touch unasked. A token that keeps
+    /// such a word records it once the signature of the request is made.
+    fn accepts_untouched(&self) -> bool {
+        false
+    }
 
     /// Asks the user for the PIN of a key that can be given aliases on the
     /// way. Whoever cannot take aliases asks for the PIN alone.
@@ -121,6 +138,28 @@ pub trait Token: Send + Sync + 'static {
     /// `work (YubiKey #12345678)`. `None`: the token has no such name.
     fn device_name(&self, _key: &KeyData) -> Option<String> {
         None
+    }
+
+    /// Whether the user is to be asked before `key` signs: it can sign
+    /// without a touch, and the user has not said that this is fine. A
+    /// token that keeps no such word of the user asks for nothing.
+    fn asks_before(&self, _key: &KeyData) -> bool {
+        false
+    }
+
+    /// For how many days the user's "do not ask me again" holds.
+    fn acceptance_days(&self) -> u32 {
+        crate::consent::DEFAULT_DAYS
+    }
+
+    /// Records that the user accepts that `key` signs without a touch
+    /// unasked, with no signature for anyone on the way. `pin` is what
+    /// shows that it is the user who says so: the token must have the
+    /// device check it, whether or not the key wants a PIN to sign.
+    fn accept_with_pin(&self, _key: &KeyData, _pin: &Pin) -> Result<(), TokenError> {
+        Err(TokenError::Unsupported(
+            "the token keeps no word of the user about its keys".into(),
+        ))
     }
 
     /// Drops cached secrets such as the PIN.

@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 use crate::askpass::{self, Waiting};
+use crate::consent;
 use crate::hosts::{ClientTarget, HostKeys, HostMatch};
 use crate::i18n::Lang;
 use crate::locked;
@@ -81,6 +82,9 @@ pub enum Refuse {
     /// announced is not the one it signs, or a forwarded agent relays a
     /// request that does not name the server in the signed data.
     HostMismatch,
+    /// A key of the token that can sign without a touch: its slot has the
+    /// touch policy "never" or "cached". Such a key is not offered either.
+    NoTouch,
 }
 
 pub struct Settings {
@@ -200,9 +204,15 @@ struct Attending {
     touch_tx: mpsc::UnboundedSender<()>,
     pin: PinEntry,
     details: Details,
+    /// The user said "do not ask me again" when asked about this request.
+    accept: bool,
 }
 
 impl Attendant for Attending {
+    fn accepts_untouched(&self) -> bool {
+        self.accept
+    }
+
     fn proceed(&mut self, stage: Stage) -> bool {
         let proceed = !self.abandoned.is_cancelled();
         if proceed && stage == Stage::Touch {
@@ -235,6 +245,9 @@ struct Session {
     other: Other,
     /// The keys the other agent listed when it was last asked.
     other_keys: Vec<Identity>,
+    /// The key `yubihelper accept` asked about over this connection and
+    /// has not given the PIN for yet.
+    accepting: Option<KeyInfo>,
 }
 
 /// The connection of one client to its other agent.
@@ -367,6 +380,7 @@ impl Agent {
             binds: Vec::new(),
             other: Other::Untried,
             other_keys: Vec::new(),
+            accepting: None,
         };
         let mut codec = LengthDelimitedCodec::new();
         codec.set_max_frame_length(MAX_MESSAGE_LEN);
@@ -434,7 +448,15 @@ impl Agent {
         match frame.first().copied() {
             Some(wire::SIGN_REQUEST) => self.sign_message(session, frame, cancel).await,
             Some(wire::REQUEST_IDENTITIES) => self.list(session, &cancel).await,
-            Some(wire::EXTENSION) => self.extension(session, frame, &cancel).await,
+            Some(wire::EXTENSION) => match wire::extension(frame) {
+                Some((name, details)) if name == consent::EXTENSION.as_bytes() => {
+                    let answer = self.word_about_untouched(session, details).await;
+                    // The PIN came in this message and goes no further.
+                    frame.zeroize();
+                    answer
+                }
+                _ => self.extension(session, frame, &cancel).await,
+            },
             // `ssh-add -D`: the keys of the token live on the device, what
             // can be dropped is the PIN. The other agent drops its keys.
             Some(wire::REMOVE_ALL_IDENTITIES) => {
@@ -514,8 +536,13 @@ impl Agent {
     async fn list(&self, session: &mut Session, cancel: &Cancel) -> Vec<u8> {
         let own = self.keys().await;
         let other_answered = self.ask_other_for_keys(session, cancel).await;
+        let hidden = self.settings.refuse.contains(&Refuse::NoTouch);
         let own = match own {
-            Ok(own) => own,
+            // What would be refused is not offered.
+            Ok(own) => own
+                .into_iter()
+                .filter(|key| !(hidden && key.touch.signs_untouched()))
+                .collect(),
             Err(e) if other_answered => {
                 // Without the YubiKey the other keys are still there.
                 log::warn!("listing the keys of the token: {e}");
@@ -910,14 +937,7 @@ impl Agent {
         let mut child = dialog
             .spawn(text)
             .map_err(|e| Refusal::Internal(format!("the dialog that asks did not start: {e}")))?;
-        let status = tokio::select! {
-            status = child.wait() => status,
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                return Err(Refusal::Cancelled(cancel.why()));
-            }
-        };
-        match status.map(|status| (status.code(), status)) {
+        match Self::answer(&mut child, cancel).await? {
             Ok((Some(0), _)) => Ok(()),
             Ok((Some(pin::EXIT_CANCELLED), _)) => Err(Refusal::Cancelled("refused in the dialog")),
             Ok((_, status)) => Err(Refusal::Internal(format!(
@@ -926,6 +946,191 @@ impl Agent {
             Err(e) => Err(Refusal::Internal(format!(
                 "the dialog that asks was lost: {e}"
             ))),
+        }
+    }
+
+    /// How a dialog that asks ended: its exit status, or the reason it
+    /// could not be waited for. A request given up meanwhile closes it.
+    async fn answer(
+        child: &mut Child,
+        cancel: &Cancel,
+    ) -> Result<io::Result<(Option<i32>, std::process::ExitStatus)>, Refusal> {
+        tokio::select! {
+            status = child.wait() => Ok(status.map(|status| (status.code(), status))),
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                Err(Refusal::Cancelled(cancel.why()))
+            }
+        }
+    }
+
+    /// Asks the user before a key of the token signs without a touch,
+    /// unless a word of theirs that they need not be asked still holds.
+    /// `true`: they said "do not ask me again" now, which the token is to
+    /// record with the signature.
+    ///
+    /// Such a key signs for any program of the user, with nothing to see
+    /// and nothing to do: this question is the only thing in the way. So
+    /// a question that cannot be shown is a no, whatever the policy says
+    /// of dialogs: the policy is a file any program of the user can write.
+    /// The caller holds `signing`, so no other dialog is on screen.
+    ///
+    /// An agent that was given no dialog to ask with asks nothing.
+    async fn ask_before_untouched(
+        &self,
+        info: &KeyInfo,
+        details: &Details,
+        cancel: &Cancel,
+    ) -> Result<bool, Refusal> {
+        let Some(dialog) = self.upstream.dialog.as_ref() else {
+            return Ok(false);
+        };
+        if !info.touch.signs_untouched() || !self.token.asks_before(&info.key) {
+            return Ok(false);
+        }
+        let text = prompt::render_untouched(details, info.touch);
+        log::debug!("the question of that request:\n{}", text.body);
+        let failed = match dialog.spawn_with_acceptance(&text, self.token.acceptance_days()) {
+            Ok(mut child) => match Self::answer(&mut child, cancel).await? {
+                Ok((Some(0), _)) => return Ok(false),
+                Ok((Some(pin::EXIT_ACCEPTED), _)) => return Ok(true),
+                Ok((Some(pin::EXIT_CANCELLED), _)) => {
+                    return Err(Refusal::Cancelled("refused in the dialog"));
+                }
+                Ok((_, status)) => format!("it failed ({status})"),
+                Err(e) => format!("it was lost: {e}"),
+            },
+            Err(e) => format!("it did not start: {e}"),
+        };
+        log::warn!(
+            "the question about {}, which signs without a touch: {failed}. \
+             `yubihelper accept` takes the answer in a terminal",
+            details.key
+        );
+        Err(Refusal::Policy(
+            "the question about a key that signs without a touch could not be shown",
+        ))
+    }
+
+    /// `yubihelper accept`: the user says in a terminal, with the PIN, that
+    /// a key may sign without a touch unasked. The program first asks which
+    /// key that would be and then gives the PIN, see [`consent::EXTENSION`].
+    /// The answer to each step is one byte, 1 for "done", and a line for
+    /// the user.
+    ///
+    /// The PIN is what shows who asks, and a wrong one costs a try. So it
+    /// is taken only from this program, and not over a connection `ssh`
+    /// has announced a session on: a host that a forwarded agent serves is
+    /// not to spend the tries. Which program asks is looked at in the first
+    /// step: by the second it holds the PIN and has closed its memory,
+    /// and the system does not show what such a process runs.
+    async fn word_about_untouched(&self, session: &mut Session, details: &[u8]) -> Vec<u8> {
+        let answer = |done: bool, line: &str| {
+            let mut details = vec![u8::from(done)];
+            wire::put_string(&mut details, line.as_bytes());
+            encode(Response::ExtensionResponse(Extension {
+                name: consent::EXTENSION.to_string(),
+                details: details.into(),
+            }))
+        };
+        let asked_about = session.accepting.take();
+        if !session.binds.is_empty() {
+            log::warn!("a word about a key that signs without a touch, over a forwarded agent");
+            return failure();
+        }
+        let fingerprint = |key: &KeyInfo| key.key.fingerprint(HashAlg::Sha256).to_string();
+        match details.split_first() {
+            Some((&consent::ASK, mut rest)) => {
+                if !session.peer_pid.is_some_and(peer::runs_this_program) {
+                    log::warn!(
+                        "a word about a key that signs without a touch, not from this program"
+                    );
+                    return failure();
+                }
+                let Some(wanted) = wire::take_string(&mut rest) else {
+                    return failure();
+                };
+                match self.key_to_accept(wanted).await {
+                    Ok(key) => {
+                        let line = format!(
+                            "{} ({}) would sign unasked for {} days",
+                            key.comment,
+                            fingerprint(&key),
+                            self.token.acceptance_days()
+                        );
+                        session.accepting = Some(key);
+                        answer(true, &line)
+                    }
+                    Err(line) => answer(false, &line),
+                }
+            }
+            Some((&consent::ACCEPT, mut rest)) => {
+                let (Some(key), Some(pin)) = (asked_about, wire::take_string(&mut rest)) else {
+                    log::warn!("a PIN for a key that signs without a touch, with no key named");
+                    return failure();
+                };
+                let Ok(pin) = std::str::from_utf8(pin) else {
+                    return answer(false, "the PIN is not text");
+                };
+                let pin = Pin::new(pin.to_owned());
+                let token = self.token.clone();
+                let days = token.acceptance_days();
+                let accepted = {
+                    let key = key.key.clone();
+                    spawn_blocking(move || token.accept_with_pin(&key, &pin)).await
+                };
+                match accepted {
+                    Ok(Ok(())) => {
+                        log::info!(
+                            "the user accepts that {} signs without a touch unasked",
+                            key.comment
+                        );
+                        answer(
+                            true,
+                            &format!("{} signs unasked for {days} days from now", key.comment),
+                        )
+                    }
+                    Ok(Err(e)) => answer(false, &e.to_string()),
+                    Err(e) => answer(false, &e.to_string()),
+                }
+            }
+            _ => failure(),
+        }
+    }
+
+    /// The key a word of the user would be about: the one that signs
+    /// without a touch and has the fingerprint `wanted`, or the only such
+    /// key when `wanted` is empty. `Err` is the line that says why none.
+    async fn key_to_accept(&self, wanted: &[u8]) -> Result<KeyInfo, String> {
+        if self.settings.refuse.contains(&Refuse::NoTouch) {
+            return Err(
+                "\"no-touch\" in `refuse` of the configuration leaves such keys out".to_string(),
+            );
+        }
+        let keys = self
+            .keys()
+            .await
+            .map_err(|e| format!("reading the keys: {e}"))?;
+        let fingerprint = |key: &KeyInfo| key.key.fingerprint(HashAlg::Sha256).to_string();
+        let candidates: Vec<&KeyInfo> = keys
+            .iter()
+            .filter(|key| key.touch.signs_untouched())
+            .filter(|key| wanted.is_empty() || fingerprint(key).as_bytes() == wanted)
+            .collect();
+        match candidates.as_slice() {
+            [key] => Ok((*key).clone()),
+            [] if wanted.is_empty() => Err("no key of the YubiKey signs without a touch".into()),
+            [] => Err("no key that signs without a touch has this fingerprint".into()),
+            several => {
+                let named: Vec<String> = several
+                    .iter()
+                    .map(|key| format!("{} ({})", fingerprint(key), key.comment))
+                    .collect();
+                Err(format!(
+                    "say which key by its fingerprint: {}",
+                    named.join(", ")
+                ))
+            }
         }
     }
 
@@ -972,12 +1177,24 @@ impl Agent {
         if let Some(reason) = self.refused(&details.target) {
             return Err(Refusal::Policy(reason));
         }
+        if info.touch.signs_untouched() && self.settings.refuse.contains(&Refuse::NoTouch) {
+            return Err(Refusal::Policy("the key can sign without a touch"));
+        }
+        // What the key signs for the agent alone, see `consent`: no client
+        // gets a signature that reads as the word of the user.
+        if consent::is_consent(&request.data) {
+            return Err(Refusal::Policy(
+                "the data reads as the user's word about a key, which only the agent has signed",
+            ));
+        }
         self.refuse_stale_certificate(&details)?;
 
         let reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
             _ = cancel.cancelled() => return Err(Refusal::Cancelled(cancel.why())),
         };
+        // Before the PIN: a no costs the user nothing more.
+        let accept = self.ask_before_untouched(&info, &details, &cancel).await?;
 
         // Cancelled when the request is given up for any reason: with the
         // client gone, which `cancel` says, or by the user in the dialog.
@@ -990,6 +1207,7 @@ impl Agent {
                 touch_tx,
                 pin: self.settings.pin.clone(),
                 details: details.clone(),
+                accept,
             };
             spawn_blocking(move || token.sign(&key, &request.data, request.flags, &mut attending))
         };
@@ -1440,7 +1658,7 @@ impl<'a> TouchDialog<'a> {
         self.show_at = match policy {
             TouchPolicy::Never => None,
             TouchPolicy::Always => Some(now),
-            TouchPolicy::Unknown => Some(now + delay),
+            TouchPolicy::Cached | TouchPolicy::Unknown => Some(now + delay),
         };
     }
 
@@ -1704,6 +1922,7 @@ mod tests {
                 false => Other::Open(Link::over(near)),
             },
             other_keys: Vec::new(),
+            accepting: None,
         };
         let agent = Agent::with_upstream(Arc::new(OneKey(token_key())), settings, upstream);
         (agent, session, far)
@@ -2063,6 +2282,7 @@ mod tests {
             binds: Vec::new(),
             other: Other::Closed,
             other_keys: Vec::new(),
+            accepting: None,
         }
     }
 

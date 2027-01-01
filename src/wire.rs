@@ -39,6 +39,16 @@ pub fn put_string(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// The name and the rest of an extension request, first byte included in
+/// `message`. `None`: the message is no extension request.
+pub fn extension(message: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&EXTENSION, mut body) = message.split_first()? else {
+        return None;
+    };
+    let name = take_string(&mut body)?;
+    Some((name, body))
+}
+
 /// A key an agent offers: the public key as it goes over the wire and the
 /// comment the agent has for it.
 #[derive(Clone, Debug, PartialEq, Eq)]

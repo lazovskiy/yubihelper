@@ -108,6 +108,8 @@ pub enum Outcome {
     Cancelled,
     /// The question of the dialog was answered with a yes.
     Allowed,
+    /// A yes, and the user does not want to be asked this again.
+    AllowedForGood,
     Pin(Zeroizing<String>),
     /// The PIN, and the aliases the user wants the key and its device to
     /// have once that PIN has been taken.
@@ -120,6 +122,7 @@ impl std::fmt::Debug for Outcome {
         f.write_str(match self {
             Self::Cancelled => "Cancelled",
             Self::Allowed => "Allowed",
+            Self::AllowedForGood => "AllowedForGood",
             Self::Pin(_) => "Pin(..)",
             Self::PinAndNames(..) => "PinAndNames(..)",
         })
@@ -158,10 +161,12 @@ impl Countdown {
     }
 }
 
-/// The button of a question that Enter presses.
+/// The control of a question that Enter works on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Cancel,
+    /// The box "do not ask again", in a question that has one.
+    Accept,
     Allow,
 }
 
@@ -182,6 +187,11 @@ pub struct State {
     renaming: Option<Renaming>,
     /// `None`: the dialog counts nothing down.
     countdown: Option<Countdown>,
+    /// `None`: the question has no box "do not ask again". Otherwise
+    /// whether the box is ticked.
+    accepting: Option<bool>,
+    /// For how many days a ticked box holds: the box says so.
+    accept_days: u32,
     pub outcome: Option<Outcome>,
 }
 
@@ -197,6 +207,8 @@ impl Default for State {
             length: (PIN_MIN, PIN_MAX),
             renaming: None,
             countdown: None,
+            accepting: None,
+            accept_days: 0,
             outcome: None,
         }
     }
@@ -244,6 +256,25 @@ impl State {
             };
         }
         self
+    }
+
+    /// The state of a question with a box "I accept the risk, do not ask me
+    /// again for `days` days". The box starts empty. A yes with the box
+    /// ticked is [`Outcome::AllowedForGood`].
+    pub fn with_acceptance(days: u32) -> Self {
+        Self {
+            accepting: Some(false),
+            accept_days: days,
+            ..Self::default()
+        }
+    }
+
+    /// The yes of this question: for good when the box says so.
+    fn allowed(&self) -> Outcome {
+        match self.accepting {
+            Some(true) => Outcome::AllowedForGood,
+            _ => Outcome::Allowed,
+        }
     }
 
     /// The state of a touch dialog that counts down the time the key waits:
@@ -353,10 +384,21 @@ impl State {
                     pressed: true,
                     ..
                 } if kind == Kind::Confirm => {
-                    self.focus = match self.focus {
-                        Focus::Cancel => Focus::Allow,
-                        Focus::Allow => Focus::Cancel,
+                    self.focus = match (self.focus, self.accepting.is_some()) {
+                        (Focus::Cancel, true) => Focus::Accept,
+                        (Focus::Cancel, false) | (Focus::Accept, _) => Focus::Allow,
+                        (Focus::Allow, _) => Focus::Cancel,
                     };
+                }
+                // The box is ticked with the space bar, as boxes are. That
+                // answers nothing, so it needs no wait.
+                Event::Key {
+                    key: Key::Space,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } if kind == Kind::Confirm && self.focus == Focus::Accept => {
+                    self.accepting = self.accepting.map(|ticked| !ticked);
                 }
                 // Enter that is held down since before the dialog came up
                 // keeps arriving, and nothing tells it from a new press:
@@ -368,10 +410,14 @@ impl State {
                     ..
                 } if kind == Kind::Confirm => match (*pressed, answerable) {
                     (true, true) if !self.enter_held => {
-                        self.outcome = Some(match self.focus {
-                            Focus::Cancel => Outcome::Cancelled,
-                            Focus::Allow => Outcome::Allowed,
-                        });
+                        match self.focus {
+                            Focus::Cancel => self.outcome = Some(Outcome::Cancelled),
+                            Focus::Allow => self.outcome = Some(self.allowed()),
+                            // Enter on the box ticks it and answers nothing.
+                            Focus::Accept => {
+                                self.accepting = self.accepting.map(|ticked| !ticked);
+                            }
+                        }
                     }
                     (true, true) => {}
                     (true, false) => self.enter_held = true,
@@ -455,6 +501,8 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
         }
     }
     let background = egui::Frame::central_panel(ui.style());
+    // What the row of a question with a box needs, zero for any other.
+    let mut row_width: f32 = 0.0;
     let controls = egui::Panel::bottom("controls")
         .resizable(false)
         .show_separator_line(false)
@@ -498,7 +546,7 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                 let allow = (view.kind == Kind::Confirm)
                     .then(|| ui.add_enabled(answerable, egui::Button::new(texts.submit)));
                 if allow.as_ref().is_some_and(|allow| allow.clicked()) {
-                    state.outcome = Some(Outcome::Allowed);
+                    state.outcome = Some(state.allowed());
                 }
                 let cancel = ui.button(texts.cancel);
                 if cancel.clicked() {
@@ -516,13 +564,39 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
                         }
                     });
                 }
+                let days = state.accept_days.to_string();
+                let accept = state
+                    .accepting
+                    .as_mut()
+                    .filter(|_| view.kind == Kind::Confirm)
+                    .map(|ticked| {
+                        // At the left edge, away from the buttons that answer.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.checkbox(ticked, fill(texts.accept_risk, &[("days", &days)]))
+                        })
+                        .inner
+                    });
+                if let (Some(accept), Some(allow)) = (&accept, &allow) {
+                    // The box and the buttons in one row, with the margins
+                    // of the window and a gap between the box and the rest.
+                    let spacing = ui.spacing().item_spacing.x;
+                    row_width = 2.0 * MARGIN
+                        + accept.rect.width()
+                        + GAP
+                        + cancel.rect.width()
+                        + spacing
+                        + allow.rect.width()
+                        + 1.0;
+                }
                 if let Some(allow) = allow {
-                    // The button that Enter presses is drawn as the one in
-                    // focus. Which one that is the dialog decides: wherever
-                    // Tab or an arrow has moved it, it is put back here.
-                    let focused = match state.focus {
-                        Focus::Cancel => &cancel,
-                        Focus::Allow => &allow,
+                    // The control that Enter works on is drawn as the one
+                    // in focus. Which one that is the dialog decides:
+                    // wherever Tab or an arrow has moved it, it is put back
+                    // here.
+                    let focused = match (state.focus, &accept) {
+                        (Focus::Accept, Some(accept)) => accept,
+                        (Focus::Allow, _) => &allow,
+                        _ => &cancel,
                     };
                     if !focused.enabled() {
                         // "OK" cannot be used yet, so it cannot be in focus
@@ -563,7 +637,8 @@ pub fn draw(ui: &mut egui::Ui, view: &View, state: &mut State) -> Vec2 {
         None => wanted_width(ui, view),
     };
     Vec2::new(
-        width,
+        // A short question is still as wide as its row of controls.
+        width.max(row_width.ceil()),
         title + MARGIN + text.inner.content_size.y + GAP + controls.response.rect.height(),
     )
 }
@@ -931,7 +1006,12 @@ fn measure_for(view: &View, fonts: Option<&egui::FontDefinitions>, state: &State
     if let Some(fonts) = fonts {
         ctx.set_fonts(fonts.clone());
     }
-    let mut state = State::default();
+    // The box of a question takes room in the row of the buttons.
+    let mut state = State {
+        accepting: state.accepting,
+        accept_days: state.accept_days,
+        ..State::default()
+    };
     let mut size = Vec2::new(CONTENT_WIDTH + 2.0 * MARGIN, MAX_HEIGHT);
     // The first pass tells the width, and the height is that of the text
     // laid out in a window of this width. Sizes settle on the second pass

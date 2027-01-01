@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read};
 use std::ops::Deref;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use pinentry::PassphraseInput;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::alias::{self, Names};
 use crate::daemon;
@@ -102,6 +102,75 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// Exit status of a PIN dialog that the user cancelled.
 pub const EXIT_CANCELLED: i32 = 1;
+
+/// Exit status of a question that the user answered with a yes and with
+/// "do not ask me again". A plain yes is zero.
+pub const EXIT_ACCEPTED: i32 = 4;
+
+/// The longest line taken from a terminal for a PIN.
+const TERMINAL_LINE: usize = 64;
+
+/// Asks for the PIN in the terminal the program was started from, whatever
+/// its input and output are connected to. What is typed is not shown.
+pub fn read_from_terminal(prompt: &str) -> io::Result<Pin> {
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    read_hidden(&terminal, prompt)
+}
+
+/// Prints `prompt` on `terminal` and reads a line from it with the echo
+/// off. The line goes into one buffer, which becomes the PIN: no copy of
+/// it is left behind.
+pub fn read_hidden(terminal: &std::fs::File, prompt: &str) -> io::Result<Pin> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let fd = terminal.as_raw_fd();
+    let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `fd` is open for as long as `terminal` is borrowed, and the
+    // structure is the one the call fills in.
+    if unsafe { libc::tcgetattr(fd, saved.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call above succeeded, so the structure is filled in.
+    let saved = unsafe { saved.assume_init() };
+    let mut hidden = saved;
+    hidden.c_lflag &= !libc::ECHO;
+    // SAFETY: as above; the structure is a copy of what the terminal gave.
+    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = (|| {
+        let mut out = terminal;
+        out.write_all(prompt.as_bytes())?;
+        out.flush()?;
+        let mut line = Zeroizing::new(Vec::with_capacity(TERMINAL_LINE));
+        let mut byte = Zeroizing::new([0u8; 1]);
+        loop {
+            match out.read(byte.as_mut())? {
+                0 => break,
+                _ if byte[0] == b'\n' || byte[0] == b'\r' => break,
+                // Never grown: growing would leave the start of it behind.
+                _ if line.len() < TERMINAL_LINE => line.push(byte[0]),
+                _ => {}
+            }
+        }
+        // The line break the user typed was not shown either.
+        out.write_all(b"\n")?;
+        String::from_utf8(std::mem::take(&mut *line))
+            .map(Pin::new)
+            .map_err(|e| {
+                let mut bytes = e.into_bytes();
+                bytes.zeroize();
+                io::Error::new(io::ErrorKind::InvalidData, "the PIN is not text")
+            })
+    })();
+    // SAFETY: as above; `saved` is what the terminal had before.
+    unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &saved) };
+    read
+}
 
 /// How the user is asked for the PIN.
 #[derive(Clone, Debug)]
@@ -772,5 +841,100 @@ mod tests {
             Some(Duration::from_secs(60))
         );
         assert_eq!(PinLife::DEFAULT.ttl(), Some(Duration::from_secs(8 * 3600)));
+    }
+
+    /// A terminal of the test's own: what is written to `keyboard` is
+    /// typed, what is read from it is what the screen shows.
+    fn terminal() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::FromRawFd;
+
+        let (mut keyboard, mut screen) = (0, 0);
+        // SAFETY: the call fills in the two descriptors and takes no other
+        // memory: the name and the settings are not asked for.
+        let opened = unsafe {
+            libc::openpty(
+                &mut keyboard,
+                &mut screen,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "opening a terminal");
+        // SAFETY: both descriptors are open and owned by nobody else.
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(keyboard),
+                std::fs::File::from_raw_fd(screen),
+            )
+        }
+    }
+
+    /// Types `line` once `prompt` is on the screen, and gives back all the
+    /// screen showed up to the end of the line after it. What is typed
+    /// before the prompt would be thrown away with the echo going off. The
+    /// keyboard comes back too: the terminal is gone once it is closed.
+    fn type_after(
+        mut keyboard: std::fs::File,
+        prompt: &'static str,
+        line: &'static str,
+    ) -> std::thread::JoinHandle<(String, std::fs::File)> {
+        use std::io::Write;
+
+        std::thread::spawn(move || {
+            let mut shown = Vec::new();
+            let mut byte = [0u8; 1];
+            while !shown.ends_with(prompt.as_bytes()) {
+                keyboard.read_exact(&mut byte).unwrap();
+                shown.push(byte[0]);
+            }
+            keyboard.write_all(line.as_bytes()).unwrap();
+            while !shown.ends_with(b"\n") {
+                keyboard.read_exact(&mut byte).unwrap();
+                shown.push(byte[0]);
+            }
+            (String::from_utf8(shown).unwrap(), keyboard)
+        })
+    }
+
+    #[test]
+    fn pin_typed_in_a_terminal_is_read_and_not_shown() {
+        let (keyboard, screen) = terminal();
+        let typing = type_after(keyboard, "PIN: ", "246810\n");
+
+        let pin = read_hidden(&screen, "PIN: ").unwrap();
+        assert_eq!(pin.as_str(), "246810");
+        let (shown, _keyboard) = typing.join().unwrap();
+        assert!(shown.starts_with("PIN: "), "{shown:?}");
+        assert!(!shown.contains("246810"), "{shown:?}");
+    }
+
+    #[test]
+    fn terminal_shows_what_is_typed_again_after_the_pin() {
+        use std::os::fd::AsRawFd;
+
+        let echoes = |terminal: &std::fs::File| {
+            let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: the descriptor is open and the structure is the one
+            // the call fills in.
+            assert_eq!(
+                unsafe { libc::tcgetattr(terminal.as_raw_fd(), settings.as_mut_ptr()) },
+                0
+            );
+            // SAFETY: the call succeeded.
+            unsafe { settings.assume_init() }.c_lflag & libc::ECHO != 0
+        };
+        let (keyboard, screen) = terminal();
+        assert!(echoes(&screen));
+        let typing = type_after(keyboard, "PIN: ", "123456\n");
+        read_hidden(&screen, "PIN: ").unwrap();
+        let (_, _keyboard) = typing.join().unwrap();
+        assert!(echoes(&screen));
+    }
+
+    #[test]
+    fn what_is_no_terminal_gives_no_pin() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(read_hidden(&file, "PIN: ").is_err());
     }
 }
