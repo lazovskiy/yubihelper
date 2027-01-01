@@ -329,6 +329,36 @@ pub fn render_refused(details: &Details) -> Text {
     Text::new(texts.title_refused, lines, details)
 }
 
+/// The text of the window shown while a request waits for a key that is
+/// still busy with a cancelled one: nothing can make the key stop waiting
+/// for the touch of that request. `left` is how long it may still take.
+pub fn render_busy(details: &Details, device: Option<&str>, left: Duration) -> Text {
+    let texts = details.lang.texts();
+    let key = untrusted(device.unwrap_or(&details.key), MAX_NAME_LEN);
+    let secs = left.as_secs_f64().ceil().to_string();
+    let mut lines = vec![
+        fill(texts.busy_heading, &[("key", &key)]),
+        fill(texts.busy_wait, &[("secs", &secs)]),
+        String::new(),
+    ];
+    lines.extend(facts(details));
+    Text::new(texts.title_busy, lines, details)
+}
+
+/// The text of the window that says the PIN of the key is blocked and the
+/// request was refused for that: what to do about it, then the facts of
+/// the request.
+pub fn render_pin_blocked(details: &Details) -> Text {
+    let texts = details.lang.texts();
+    let mut lines = vec![
+        fill(texts.pin_blocked_heading, &[("key", &details.key)]),
+        texts.pin_blocked_advice.to_string(),
+        String::new(),
+    ];
+    lines.extend(facts(details));
+    Text::new(texts.title_refused, lines, details)
+}
+
 /// The text of the window that says a certificate in a file of the user
 /// is out of date and is left out of what the agent offers.
 pub fn render_stale(lang: Lang, certificate: &Certificate, file: &Path) -> Text {
@@ -1948,6 +1978,74 @@ mod tests {
             render_refused(&valid(Lang::Ru, Validity::Expired(mins(1)))).title,
             "YubiKey: запрос отклонён"
         );
+    }
+
+    #[test]
+    fn busy_key_is_named_with_the_time_it_may_take() {
+        let details = valid(Lang::En, Validity::Unlimited);
+        let text = render_busy(&details, Some("work"), Duration::from_millis(11_200));
+        assert_eq!(text.title, "YubiKey: the key is busy");
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(
+            lines[0],
+            "The key work is still busy with a request that was cancelled. Do not touch it."
+        );
+        assert_eq!(
+            lines[1],
+            "This request goes on when the key is free, in about 12 s."
+        );
+        assert_eq!(lines[2], "");
+        let facts_of = |body: &str| body.split_once("\n\n").unwrap().1.to_string();
+        assert_eq!(facts_of(&text.body), facts_of(&render(&details).body));
+        // Without a name of the device the key is named as in the facts.
+        let unnamed = render_busy(&details, None, Duration::from_secs(3));
+        assert!(
+            unnamed
+                .body
+                .starts_with(&format!("The key {} is", details.key))
+        );
+        // It is not taken for the touch dialog in any language.
+        for lang in Lang::ALL {
+            let mut details = details.clone();
+            details.lang = lang;
+            let body = render_busy(&details, None, Duration::from_secs(3)).body;
+            let touch = render(&details).body;
+            assert_ne!(body.lines().next(), touch.lines().next(), "{body}");
+        }
+    }
+
+    #[test]
+    fn blocked_pin_is_named_with_the_key_and_the_way_out() {
+        let details = valid(Lang::En, Validity::Unlimited);
+        let text = render_pin_blocked(&details);
+        assert_eq!(text.title, "YubiKey: request refused");
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!(
+                "The PIN of the key {} is blocked. The request was refused.",
+                details.key
+            )
+        );
+        assert_eq!(
+            lines[1],
+            "Too many wrong PINs were entered. Unblock the PIN with the PUK: ykman piv access unblock-pin"
+        );
+        assert_eq!(lines[2], "");
+        // Then the facts of the request, as the touch dialog has them.
+        let facts_of = |body: &str| body.split_once("\n\n").unwrap().1.to_string();
+        assert_eq!(facts_of(&text.body), facts_of(&render(&details).body));
+        // The command is the same in every language.
+        for lang in Lang::ALL {
+            let mut details = details.clone();
+            details.lang = lang;
+            let body = render_pin_blocked(&details).body;
+            assert!(body.contains("ykman piv access unblock-pin"), "{body}");
+            assert!(
+                body.lines().next().unwrap().contains(&details.key),
+                "{body}"
+            );
+        }
     }
 
     #[test]

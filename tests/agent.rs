@@ -38,6 +38,8 @@ struct SoftToken {
     touch_wait: Duration,
     /// Nobody touches the key: the wait ends in a refusal.
     never_touched: AtomicBool,
+    /// The device takes no PIN any more.
+    pin_blocked: AtomicBool,
     /// The key wants its PIN before every signature.
     asks_for_pin: AtomicBool,
     /// PINs the token was given.
@@ -82,6 +84,9 @@ impl Token for SoftToken {
     ) -> Result<Signature, TokenError> {
         if key != self.key.public_key().key_data() {
             return Err(TokenError::UnknownKey);
+        }
+        if self.pin_blocked.load(Ordering::SeqCst) {
+            return Err(TokenError::PinBlocked);
         }
         if self.busy.swap(true, Ordering::SeqCst) {
             self.overlaps.fetch_add(1, Ordering::SeqCst);
@@ -154,6 +159,9 @@ enum DialogBehaviour {
     Stay,
     /// The user dismisses it after half a second.
     Dismiss,
+    /// The user dismisses the touch dialog after half a second and leaves
+    /// every other window open.
+    DismissTouch,
     /// Fails to start.
     Broken,
 }
@@ -244,6 +252,7 @@ impl Harness {
             pin_wait,
             touch_wait,
             never_touched: AtomicBool::new(false),
+            pin_blocked: AtomicBool::new(false),
             asks_for_pin: AtomicBool::new(false),
             pins: std::sync::Mutex::new(Vec::new()),
             name: std::sync::Mutex::new(KEY_COMMENT.to_string()),
@@ -263,6 +272,9 @@ impl Harness {
         let ending = match behaviour {
             DialogBehaviour::Stay => "exec sleep 60",
             DialogBehaviour::Dismiss => "sleep 0.5; exit 0",
+            DialogBehaviour::DismissTouch => {
+                "case \"$YKH_TEXT\" in Коснись*) sleep 0.5; exit 0;; esac; exec sleep 60"
+            }
             DialogBehaviour::Broken => "exit 3",
         };
         let script = format!(
@@ -1866,6 +1878,170 @@ async fn pin_dialog_says_what_the_pin_is_for_and_its_answer_reaches_the_key() {
     assert!(!text.contains("Коснись ключа"), "{text}");
     // The touch dialog comes after the PIN, not together with it.
     assert_eq!(harness.dialogs().len(), 1);
+}
+
+/// Nothing makes a key stop waiting for the touch of a cancelled request,
+/// so the next request waits for the key. A window says so meanwhile, and
+/// the request goes on when the key is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_that_waits_for_a_busy_key_says_so_and_goes_on() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_secs(3),
+        DialogBehaviour::DismissTouch,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("first"))
+        .await
+        .expect_err("dismissed");
+    assert_eq!(harness.dialogs().len(), 1);
+    let second = {
+        let mut command = harness.sign_command("second");
+        tokio::spawn(async move { run(&mut command).await })
+    };
+
+    eventually("the window about the busy key is shown", || {
+        harness.dialogs().len() == 2
+    })
+    .await;
+    let dialogs = harness.dialogs();
+    let (pid, text) = dialogs
+        .iter()
+        .find(|(_, text)| text.contains("ещё занят"))
+        .expect("the window about the busy key");
+    let heading = text.lines().next().unwrap();
+    assert!(heading.contains("Не касайся"), "{text}");
+    assert!(!text.contains("Коснись"), "it asks for no touch: {text}");
+    // The facts are those of the request that waits.
+    assert!(text.contains("second"), "{text}");
+    // It counts down what is left of the wait of the key.
+    let told = std::fs::read_to_string(harness.path(&format!("time.{pid}"))).unwrap();
+    let (total, left) = told.split_once(' ').expect("two numbers");
+    let (total, left): (u64, u64) = (total.parse().unwrap(), left.parse().unwrap());
+    assert_eq!(total, 15_000);
+    assert!(left < total && left > 10_000, "{left}");
+    assert_eq!(harness.token.overlaps.load(Ordering::SeqCst), 0);
+
+    // The key is free: the window goes, the request gets its touch dialog.
+    eventually("the window is closed", || !process_is_alive(*pid)).await;
+    eventually("the touch dialog of the second request", || {
+        harness.dialogs().len() == 3
+    })
+    .await;
+    second
+        .await
+        .unwrap()
+        .expect_err("dismissed as the first was");
+    assert_eq!(harness.token.overlaps.load(Ordering::SeqCst), 0);
+}
+
+/// Closing the window about the busy key gives up the request that waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_window_about_a_busy_key_gives_the_request_up() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_secs(3),
+        DialogBehaviour::Dismiss,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+
+    run(&mut harness.sign_command("first"))
+        .await
+        .expect_err("dismissed");
+    let started = Instant::now();
+    run(&mut harness.sign_command("second"))
+        .await
+        .expect_err("given up");
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(2000),
+        "refused before the key was free, took {took:?}"
+    );
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2, "{dialogs:?}");
+    assert!(dialogs.iter().any(|(_, text)| text.contains("ещё занят")));
+    // The key was asked for the first request alone.
+    eventually("the abandoned operation finishes", || {
+        harness.token.signatures.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 1);
+}
+
+/// A request that finds the key free shows no such window.
+#[tokio::test(flavor = "multi_thread")]
+async fn free_key_shows_no_window_about_a_busy_one() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    for name in ["first", "second"] {
+        run(&mut harness.sign_command(name))
+            .await
+            .expect("signing succeeds");
+    }
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 2);
+    assert!(dialogs.iter().all(|(_, text)| !text.contains("ещё занят")));
+}
+
+/// A blocked PIN is a reason the client cannot pass on: `ssh` only says
+/// that the agent refused. A window says it, with what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_is_told_when_the_pin_is_blocked() {
+    let harness = Harness::start(TouchPolicy::Always, Duration::ZERO, DialogBehaviour::Stay).await;
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    harness.token.pin_blocked.store(true, Ordering::SeqCst);
+
+    run(&mut harness.sign_command("letter"))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert!(
+        harness.token.pins.lock().unwrap().is_empty(),
+        "no PIN asked"
+    );
+    for _ in 0..100 {
+        if !harness.dialogs().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dialogs = harness.dialogs();
+    assert_eq!(dialogs.len(), 1, "one window");
+    let text = &dialogs[0].1;
+    let first = text.lines().next().unwrap();
+    assert!(
+        first.contains("PIN") && first.contains("заблокирован"),
+        "{text}"
+    );
+    assert!(text.contains("ykman piv access unblock-pin"), "{text}");
+    // It is not the touch dialog: nothing in it asks for a touch.
+    assert!(!text.contains("Коснись"), "{text}");
 }
 
 /// The touch dialog is told how long the key waits in all and how much of

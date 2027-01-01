@@ -808,7 +808,8 @@ fn text_block(ui: &mut egui::Ui, view: &View, live: Option<&(String, String)>) {
         // As far from what follows as one paragraph is from the next.
         ui.add_space(PARAGRAPH_GAP);
     }
-    for line in lines {
+    let mut lines = lines.peekable();
+    while let Some(line) = lines.next() {
         if line.is_empty() {
             ui.add_space(PARAGRAPH_GAP);
             continue;
@@ -818,6 +819,11 @@ fn text_block(ui: &mut egui::Ui, view: &View, live: Option<&(String, String)>) {
             // is what must not be read past.
             let color = ui.visuals().error_fg_color;
             ui.label(RichText::new(line).size(HEADING_FONT).color(color));
+            // As far from what is said about it as from the heading above.
+            // An empty line that follows is that distance already.
+            if lines.peek().is_some_and(|next| !next.is_empty()) {
+                ui.add_space(PARAGRAPH_GAP);
+            }
             continue;
         }
         // The facts are laid out in columns with spaces.
@@ -1086,6 +1092,19 @@ impl eframe::App for App {
     }
 }
 
+/// Runs `show` and turns a panic in it into an error that carries what the
+/// panic said.
+fn no_panic(show: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(show)).unwrap_or_else(|panic| {
+        let said = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no reason given");
+        Err(format!("the window system could not be used: {said}"))
+    })
+}
+
 /// Shows the dialog and returns when it is closed. `state` is
 /// [`State::default`], or [`State::secret`] for a dialog that takes a
 /// secret other than the PIN of a YubiKey.
@@ -1119,18 +1138,53 @@ pub fn run(title: &str, view: View, state: State) -> Result<Outcome, String> {
         wanted: Vec2::ZERO,
         result: result.clone(),
     };
-    eframe::run_native(
-        title,
-        options,
-        Box::new(move |creation| {
-            if let Some(fonts) = fonts {
-                creation.egui_ctx.set_fonts(fonts);
-            }
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|e| e.to_string())?;
+    // The libraries of the window system are loaded when the window is
+    // opened, and the code that loads them panics when one is missing:
+    // X11 without libxkbcommon-x11 does. That is a window that cannot be
+    // shown, like any other, and is reported as one.
+    no_panic(|| {
+        eframe::run_native(
+            title,
+            options,
+            Box::new(move |creation| {
+                if let Some(fonts) = fonts {
+                    creation.egui_ctx.set_fonts(fonts);
+                }
+                Ok(Box::new(app))
+            }),
+        )
+        .map_err(|e| e.to_string())
+    })?;
     // A window closed in any other way is a cancellation.
     let outcome = locked(&result).take();
     Ok(outcome.unwrap_or(Outcome::Cancelled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_panic;
+
+    #[test]
+    fn panic_while_the_window_opens_is_an_error_with_its_reason() {
+        let shown = no_panic(|| panic!("Library libxkbcommon-x11.so could not be loaded."));
+        assert_eq!(
+            shown,
+            Err("the window system could not be used: Library libxkbcommon-x11.so could not be loaded.".to_string())
+        );
+        let library = "libfoo";
+        let shown = no_panic(|| panic!("no {library}"));
+        assert_eq!(
+            shown,
+            Err("the window system could not be used: no libfoo".to_string())
+        );
+    }
+
+    #[test]
+    fn what_the_window_returns_is_passed_on() {
+        assert_eq!(no_panic(|| Ok(())), Ok(()));
+        assert_eq!(
+            no_panic(|| Err("no display".into())),
+            Err("no display".to_string())
+        );
+    }
 }

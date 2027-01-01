@@ -372,25 +372,25 @@ impl ClientTarget {
 /// lines: nothing signed confirms it, it is as good as the name of the
 /// process that asks.
 ///
-/// The last host is given the name the user typed when `-W` has another,
-/// as it does for an alias of `ssh_config`: `db (10.0.0.5)`.
+/// A host is given the name its own `ssh` was started with when `-W` has
+/// another, as it does for an alias of `ssh_config`: `db (10.0.0.5)`.
 pub fn onward(chain: &[Process]) -> Vec<String> {
-    let mut path = Vec::new();
+    let mut path: Vec<String> = Vec::new();
     let clients = chain
         .iter()
         .take_while(|process| process.name == "ssh")
         .map(|process| ClientTarget::from_cmdline(&process.cmdline));
     for client in clients {
+        // The host this client logs in to is the one its child forwards
+        // to, and the client has it by the name it was given.
+        if let (Some(last), Some(typed)) = (path.last_mut(), client.destination)
+            && !typed.eq_ignore_ascii_case(last)
+        {
+            *last = format!("{typed} ({last})");
+        }
         match client.forward {
             Some(next) => path.push(next),
-            None => {
-                if let (Some(last), Some(typed)) = (path.last_mut(), client.destination)
-                    && !typed.eq_ignore_ascii_case(last)
-                {
-                    *last = format!("{typed} ({last})");
-                }
-                break;
-            }
+            None => break,
         }
     }
     path
@@ -949,6 +949,23 @@ mod tests {
                 "ssh -J jump root@db.example.com"
             ])),
             names(&["DB.example.com"])
+        );
+    }
+
+    #[test]
+    fn a_host_in_the_middle_has_the_name_its_ssh_was_started_with() {
+        // `ssh -J a,b target` with aliases of ssh_config: `-W` carries the
+        // address of each next host, its own ssh carries the alias.
+        let typed = "ssh -J a,b target";
+        let for_b = "ssh -J a -W [10.0.0.3]:22 b";
+        let for_a = "ssh -W [10.0.0.2]:22 a";
+        assert_eq!(
+            onward(&chain(&[for_a, for_b, typed, "bash"])),
+            names(&["b (10.0.0.2)", "target (10.0.0.3)"])
+        );
+        assert_eq!(
+            onward(&chain(&[for_b, typed, "bash"])),
+            names(&["target (10.0.0.3)"])
         );
     }
 

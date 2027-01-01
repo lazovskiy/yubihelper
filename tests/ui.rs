@@ -954,6 +954,41 @@ fn window_is_wide_enough_for_the_alert() {
     assert_eq!(height(alert), height("Вопрос?"));
 }
 
+/// What is said about the alert stands as far under it as the heading
+/// stands above it. An empty line after the alert is that distance already
+/// and is not doubled.
+#[test]
+fn alert_is_as_far_from_what_follows_as_from_the_heading() {
+    let alert = "ОПАСНО: этот ключ подписывает без касания";
+    let advice = "Подпись тогда получит любая ваша программа.";
+    let fact = "Кто:  ssh db (pid 41202)";
+    let gaps = |body: String| {
+        let view = View {
+            body,
+            mark: None,
+            ..view(Kind::Confirm)
+        };
+        let size = measure(&view, None);
+        let mut harness = sized(view, size.into());
+        harness.run();
+        let rect = |label: &str| harness.get_by_label(label).rect();
+        let next = if harness.query_by_label(advice).is_some() {
+            advice
+        } else {
+            fact
+        };
+        (
+            rect(alert).top() - rect("Вопрос?").bottom(),
+            rect(next).top() - rect(alert).bottom(),
+        )
+    };
+    let (above, below) = gaps(format!("Вопрос?\n{alert}\n{advice}\n\n{fact}"));
+    assert!(above > 0.0);
+    assert_eq!(below, above, "a line right under the alert");
+    let (above, below) = gaps(format!("Вопрос?\n{alert}\n\n{fact}"));
+    assert_eq!(below, above, "an empty line under the alert");
+}
+
 /// Not a check: draws the dialog that asks a question to a PNG file for a
 /// human to look at. Runs only when `YKH_SNAPSHOT_DIR` names a directory.
 #[test]

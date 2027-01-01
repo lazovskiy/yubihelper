@@ -60,7 +60,7 @@ pub const FLAGS: u32 = SSH_AGENT_RSA_SHA2_512;
 
 /// For how many days the word of the user holds unless the configuration
 /// says otherwise.
-pub const DEFAULT_DAYS: u32 = 90;
+pub const DEFAULT_DAYS: u32 = 14;
 
 const DAY: u64 = 24 * 60 * 60;
 
