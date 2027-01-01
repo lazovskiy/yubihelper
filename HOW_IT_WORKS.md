@@ -238,10 +238,16 @@ Two more rules:
 
 - **The key decides whether a signature needs a touch, not the agent.** A
   key generated with touch policy `never` signs for any process of yours,
-  with no touch and no dialog, under any agent. yubihelper says so in its
-  log when it finds such a key. With policy `cached`, the key signs without
-  a touch for 15 seconds after one. To offer only the keys you mean to
-  offer, list their slots in `slots`.
+  with no touch, under any agent. With policy `cached`, the key signs
+  without a touch for 15 seconds after one. yubihelper asks you before such
+  a key signs, until you say in that dialog that you accept the risk. See
+  [Keys that sign without a touch](USAGE.md#keys-that-sign-without-a-touch).
+  Your answer is kept as a signature made by that key, with an end date
+  in it, so a program that can only write your files cannot give it for
+  you. The question itself is a window: a program that can click in it
+  gets past it. So does a program that knows the PIN, and it needs no
+  agent for that. To offer only the keys you mean to offer, list their
+  slots in `slots`, or put `no-touch` into `refuse`.
 - **The dialog informs you. It does not authorise anything.** Another
   program of yours can draw a window over it, or a window that looks like
   it. "Who" is what the operating system says about the asking process, and

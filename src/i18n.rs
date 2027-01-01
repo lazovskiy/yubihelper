@@ -119,6 +119,14 @@ pub struct Texts {
     pub advice_askpass: &'static str,
     /// Follows `alert`: the request did not come through this agent.
     pub alert_direct: &'static str,
+    /// Follows `alert`: the key never waits for a touch.
+    pub alert_no_touch: &'static str,
+    /// Follows `alert`: the key remembers a touch for a while.
+    pub alert_cached_touch: &'static str,
+    /// What to do about the two above.
+    pub advice_touch: &'static str,
+    /// The box of that question: `{days}` is for how long the answer holds.
+    pub accept_risk: &'static str,
     pub mark: &'static str,
     pub mark_missing: &'static str,
     pub who: &'static str,
@@ -198,7 +206,7 @@ pub struct Texts {
 
 impl Texts {
     /// All of them, for checks that go over every text.
-    pub fn all(&self) -> [&'static str; 66] {
+    pub fn all(&self) -> [&'static str; 70] {
         [
             self.title_touch,
             self.title_pin,
@@ -214,6 +222,10 @@ impl Texts {
             self.alert_not_asked,
             self.advice_askpass,
             self.alert_direct,
+            self.alert_no_touch,
+            self.alert_cached_touch,
+            self.advice_touch,
+            self.accept_risk,
             self.mark,
             self.mark_missing,
             self.who,
@@ -285,6 +297,10 @@ static EN: Texts = Texts {
     alert_not_asked: "the agent of this key did not ask yubihelper",
     advice_askpass: "Add the key with ssh-add -c and give its agent yubihelper-askpass as SSH_ASKPASS: then no program gets a signature without this question.",
     alert_direct: "this key is used directly, not through yubihelper",
+    alert_no_touch: "this key signs without a touch",
+    alert_cached_touch: "for 15 seconds after a touch this key signs without one",
+    advice_touch: "Any program of yours can then get a signature, and the key does not blink. This question is what stands in its way. Safer: a key made with the touch policy \"always\".",
+    accept_risk: "I accept the risk, don't ask me again for {days} days",
     mark: "Mark:  ",
     mark_missing: "none — the request is not from an ssh that showed a mark in the terminal",
     who: "Who:   ",
@@ -354,6 +370,10 @@ static RU: Texts = Texts {
     alert_not_asked: "агент этого ключа не спрашивал yubihelper",
     advice_askpass: "Добавьте ключ через ssh-add -c и задайте его агенту yubihelper-askpass в SSH_ASKPASS: тогда без этого вопроса подпись не получит ни одна программа.",
     alert_direct: "ключом пользуются напрямую, в обход yubihelper",
+    alert_no_touch: "этот ключ подписывает без касания",
+    alert_cached_touch: "15 секунд после касания этот ключ подписывает без него",
+    advice_touch: "Подпись тогда получит любая ваша программа, и ключ не мигнёт. Ей мешает только этот вопрос. Надёжнее ключ, созданный с политикой касания «always».",
+    accept_risk: "Принимаю риск, не спрашивать {days} дн.",
     mark: "Метка: ",
     mark_missing: "нет — запрос не от ssh, показавшего метку в терминале",
     who: "Кто:  ",
@@ -423,6 +443,10 @@ static FI: Texts = Texts {
     alert_not_asked: "tämän avaimen agentti ei kysynyt yubihelperiltä",
     advice_askpass: "Lisää avain komennolla ssh-add -c ja anna sen agentille yubihelper-askpass muuttujassa SSH_ASKPASS: silloin mikään ohjelma ei saa allekirjoitusta ilman tätä kysymystä.",
     alert_direct: "avainta käytetään suoraan, yubihelperin ohi",
+    alert_no_touch: "tämä avain allekirjoittaa ilman kosketusta",
+    alert_cached_touch: "15 sekuntia kosketuksen jälkeen tämä avain allekirjoittaa ilman kosketusta",
+    advice_touch: "Silloin mikä tahansa ohjelmasi saa allekirjoituksen, eikä avain vilku. Vain tämä kysymys on sen tiellä. Turvallisempi on avain, joka on luotu kosketuskäytännöllä \"always\".",
+    accept_risk: "Hyväksyn riskin, älä kysy {days} päivään",
     mark: "Merkki: ",
     mark_missing: "ei ole — pyyntö ei tule ssh:lta, joka näytti merkin päätteessä",
     who: "Kuka:   ",

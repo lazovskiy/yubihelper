@@ -846,3 +846,250 @@ fn keys_of_an_agent_started_from_the_profile_are_offered() {
     assert!(listed.contains(&profile.key.as_str()), "{listed:?}");
     assert!(!listed.contains(&desktop.key.as_str()), "{listed:?}");
 }
+
+/// `yubihelper --config <empty> accept --socket <socket>`.
+fn accept_command(place: &Place) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .arg("--config")
+        .arg(place.dir.path().join("config.toml"))
+        .args(["accept", "--socket"])
+        .arg(place.socket())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// The agent of this test has no YubiKey, so what it says is that there is
+/// nothing to accept. It says so to the program it runs itself: what it
+/// tells anybody else is a failure, and the command would report that it
+/// could not ask.
+#[test]
+fn accept_asks_the_agent_and_wants_no_pin_when_there_is_nothing_to_accept() {
+    use std::os::unix::process::CommandExt;
+
+    let mut place = Place::new();
+    started(&mut place, &[]);
+
+    let mut command = accept_command(&place);
+    // SAFETY: the call between fork and exec is one system call that
+    // takes no memory: the process leaves the session, and with it the
+    // terminal the tests were started from.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    let said = text(&output.stderr);
+    assert!(said.contains("the agent says: "), "{said}");
+    assert!(!said.contains("asking the agent"), "{said}");
+    // It did not get as far as the PIN, which it has no terminal for.
+    assert!(!said.contains("reading the PIN"), "{said}");
+    assert_eq!(text(&output.stdout), "");
+}
+
+const ACCEPT_EXTENSION: &[u8] = b"accept-no-touch@yubihelper";
+
+/// Stands in for the agent: reads one request of `yubihelper accept` and
+/// returns what follows the name of the extension, or `None` when the
+/// program went away instead.
+fn accept_request(stream: &mut UnixStream) -> Option<Vec<u8>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).ok()?;
+    let mut message = vec![0u8; u32::from_be_bytes(len) as usize];
+    stream.read_exact(&mut message).ok()?;
+    let mut header = vec![27];
+    header.extend_from_slice(&(ACCEPT_EXTENSION.len() as u32).to_be_bytes());
+    header.extend_from_slice(ACCEPT_EXTENSION);
+    Some(
+        message
+            .strip_prefix(header.as_slice())
+            .expect("the extension request")
+            .to_vec(),
+    )
+}
+
+/// The answer of the agent: done or not, and a line for the user.
+fn accept_answer(stream: &mut UnixStream, done: bool, line: &str) {
+    let mut message = vec![29];
+    message.extend_from_slice(&(ACCEPT_EXTENSION.len() as u32).to_be_bytes());
+    message.extend_from_slice(ACCEPT_EXTENSION);
+    message.push(u8::from(done));
+    message.extend_from_slice(&(line.len() as u32).to_be_bytes());
+    message.extend_from_slice(line.as_bytes());
+    stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&message).unwrap();
+}
+
+/// A length and the bytes, as the protocol writes a string.
+fn string(bytes: &[u8]) -> Vec<u8> {
+    let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+#[test]
+fn accept_without_a_terminal_gives_the_agent_no_pin() {
+    use std::os::unix::process::CommandExt;
+
+    let place = Place::new();
+    let listener = std::os::unix::net::UnixListener::bind(place.socket()).unwrap();
+    let agent = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let asked = accept_request(&mut stream).unwrap();
+        accept_answer(
+            &mut stream,
+            true,
+            "work: prod would sign unasked for 90 days",
+        );
+        (asked, accept_request(&mut stream))
+    });
+
+    let mut command = accept_command(&place);
+    command.arg("SHA256:abc");
+    // SAFETY: as in the test above.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    let said = text(&output.stderr);
+    assert!(said.contains("reading the PIN"), "{said}");
+    // The user was told which key and what the PIN would accept.
+    assert!(
+        said.contains("work: prod would sign unasked for 90 days"),
+        "{said}"
+    );
+    assert!(said.contains("signs for any program of yours"), "{said}");
+    let (asked, then) = agent.join().unwrap();
+    // The first step: which key, by the fingerprint given to the command.
+    assert_eq!(asked, [&[0u8][..], &string(b"SHA256:abc")].concat());
+    assert_eq!(then, None, "the program went away");
+}
+
+#[test]
+fn accept_hands_the_pin_typed_in_the_terminal_to_the_agent() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let place = Place::new();
+    let listener = std::os::unix::net::UnixListener::bind(place.socket()).unwrap();
+    let agent = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let asked = accept_request(&mut stream).unwrap();
+        accept_answer(
+            &mut stream,
+            true,
+            "work: prod would sign unasked for 90 days",
+        );
+        let given = accept_request(&mut stream).unwrap();
+        accept_answer(
+            &mut stream,
+            true,
+            "work: prod signs unasked for 90 days from now",
+        );
+        (asked, given)
+    });
+
+    let (mut keyboard, mut screen) = (0, 0);
+    // SAFETY: the call fills in the two descriptors and is given nothing
+    // else to write to.
+    let opened = unsafe {
+        libc::openpty(
+            &mut keyboard,
+            &mut screen,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "opening a terminal");
+    // SAFETY: both descriptors are open and owned by nobody else.
+    let (mut keyboard, screen) = unsafe {
+        (
+            std::fs::File::from_raw_fd(keyboard),
+            std::fs::File::from_raw_fd(screen),
+        )
+    };
+
+    let mut command = accept_command(&place);
+    let terminal = screen.as_raw_fd();
+    // SAFETY: two system calls between fork and exec that take no memory:
+    // the process gets a session of its own with the test's terminal as
+    // the terminal of that session, which is what `/dev/tty` then names.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::ioctl(terminal, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+
+    // The PIN is typed once it is asked for, and is not shown.
+    let mut shown = Vec::new();
+    let mut byte = [0u8; 1];
+    while !shown.ends_with(b"PIN of the YubiKey: ") {
+        keyboard.read_exact(&mut byte).unwrap();
+        shown.push(byte[0]);
+    }
+    keyboard.write_all(b"246810\n").unwrap();
+    while !shown.ends_with(b"\n") {
+        keyboard.read_exact(&mut byte).unwrap();
+        shown.push(byte[0]);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!text(&shown).contains("246810"), "{:?}", text(&shown));
+    drop(screen);
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // The last word of the agent is what the command prints.
+    assert_eq!(
+        text(&output.stdout),
+        "work: prod signs unasked for 90 days from now\n"
+    );
+    assert!(!text(&output.stderr).contains("246810"));
+    let (asked, given) = agent.join().unwrap();
+    // No fingerprint was given to the command: the only key there is.
+    assert_eq!(asked, [&[0u8][..], &string(b"")].concat());
+    assert_eq!(given, [&[1u8][..], &string(b"246810")].concat());
+}
+
+#[test]
+fn accept_reports_what_the_agent_says_against_the_pin() {
+    let place = Place::new();
+    let listener = std::os::unix::net::UnixListener::bind(place.socket()).unwrap();
+    let agent = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accept_request(&mut stream).unwrap();
+        accept_answer(
+            &mut stream,
+            false,
+            "no key of the YubiKey signs without a touch",
+        );
+        accept_request(&mut stream)
+    });
+
+    let output = accept_command(&place).output().unwrap();
+
+    assert!(!output.status.success());
+    let said = text(&output.stderr);
+    assert!(
+        said.contains("the agent says: no key of the YubiKey signs without a touch"),
+        "{said}"
+    );
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(agent.join().unwrap(), None, "no PIN was sent");
+}

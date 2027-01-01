@@ -95,6 +95,10 @@ pub struct Outcome {
     pub result: Result<Vec<u8>, CardError>,
 }
 
+/// What became of a second signature asked for in the same exchange.
+/// `None`: none was asked for, or the first was not made.
+pub type Second = Option<Result<Vec<u8>, CardError>>;
+
 /// Runs the whole exchange. The caller holds the transaction around it.
 ///
 /// `proceed` is asked right before the key starts waiting for a touch.
@@ -103,8 +107,23 @@ pub fn sign(
     request: &Request<'_>,
     proceed: &mut dyn FnMut() -> bool,
 ) -> Outcome {
+    sign_two(card, request, None, proceed).0
+}
+
+/// As [`sign`], and once that signature is made the same key signs
+/// `second` as well, before the card forgets the PIN. A key that remembers
+/// a touch still remembers the one it was just given.
+///
+/// Whatever becomes of the second signature, the first stands.
+pub fn sign_two(
+    card: &mut impl Channel,
+    request: &Request<'_>,
+    second: Option<&[u8]>,
+    proceed: &mut dyn FnMut() -> bool,
+) -> (Outcome, Second) {
     let mut pin_sent = false;
     let mut pin_accepted = false;
+    let mut also = None;
     let result = (|| {
         select(card, &PIV_APPLET)?;
         let found = serial(card)?;
@@ -123,7 +142,18 @@ pub fn sign(
         if !proceed() {
             return Err(CardError::Abandoned);
         }
-        general_authenticate(card, request.algorithm, request.slot, request.input)
+        let signature = general_authenticate(card, request.algorithm, request.slot, request.input)?;
+        if let Some(input) = second {
+            also = Some((|| {
+                // A key that wants its PIN for every signature wants it
+                // again. The card has just taken this one.
+                if let Some(pin) = request.pin {
+                    verify(card, pin)?;
+                }
+                general_authenticate(card, request.algorithm, request.slot, input)
+            })());
+        }
+        Ok(signature)
     })();
     if pin_sent {
         // Best effort: the caller resets the card as well.
@@ -131,10 +161,13 @@ pub fn sign(
             log::debug!("deselecting the PIV applet: {e}");
         }
     }
-    Outcome {
-        pin_accepted,
-        result,
-    }
+    (
+        Outcome {
+            pin_accepted,
+            result,
+        },
+        also,
+    )
 }
 
 /// Splits the status word off an answer.
@@ -315,15 +348,34 @@ pub fn sign_on_reader(
     request: &Request<'_>,
     proceed: &mut dyn FnMut() -> bool,
 ) -> Outcome {
-    let failed = |what: &str, e: pcsc::Error| Outcome {
-        pin_accepted: false,
-        result: Err(CardError::Transport(format!("{what}: PC/SC error: {e}"))),
+    sign_two_on_reader(reader, request, None, proceed).0
+}
+
+/// As [`sign_on_reader`], with a second signature as in [`sign_two`]: both
+/// inside the one transaction.
+pub fn sign_two_on_reader(
+    reader: &str,
+    request: &Request<'_>,
+    second: Option<&[u8]>,
+    proceed: &mut dyn FnMut() -> bool,
+) -> (Outcome, Second) {
+    let failed = |what: &str, e: pcsc::Error| {
+        (
+            Outcome {
+                pin_accepted: false,
+                result: Err(CardError::Transport(format!("{what}: PC/SC error: {e}"))),
+            },
+            None,
+        )
     };
     let Ok(reader) = CString::new(reader) else {
-        return Outcome {
-            pin_accepted: false,
-            result: Err(CardError::Malformed("reader name")),
-        };
+        return (
+            Outcome {
+                pin_accepted: false,
+                result: Err(CardError::Malformed("reader name")),
+            },
+            None,
+        );
     };
     let context = match pcsc::Context::establish(pcsc::Scope::System) {
         Ok(context) => context,
@@ -342,7 +394,7 @@ pub fn sign_on_reader(
     };
     let outcome = match card.transaction() {
         Ok(transaction) => {
-            let outcome = sign(&mut Held(&transaction), request, proceed);
+            let outcome = sign_two(&mut Held(&transaction), request, second, proceed);
             if let Err((_, e)) = transaction.end(disposition) {
                 log::debug!("ending the PC/SC transaction: {e}");
             }
@@ -600,5 +652,169 @@ mod tests {
         let mut card = Script::new(&[OK, SERIAL_ANSWER, answer]);
         let outcome = sign(&mut card, &request(None, 0x11, &[0x11; 32]), &mut || true);
         assert!(matches!(outcome.result, Err(CardError::Malformed(_))));
+    }
+
+    /// The commands of one signature over a 48-byte digest, with slot 9a.
+    fn authenticate(digest: &[u8; 48]) -> Vec<u8> {
+        concat(&[
+            &[
+                0x00, 0x87, 0x14, 0x9a, 0x36, 0x7c, 0x34, 0x82, 0x00, 0x81, 0x30,
+            ],
+            digest,
+        ])
+    }
+
+    /// The answer of the card with a signature of eight bytes.
+    fn signed(signature: &[u8; 8]) -> Vec<u8> {
+        concat(&[&[0x7c, 0x0a, 0x82, 0x08], signature, OK])
+    }
+
+    const FIRST: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+    const SECOND: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x03, 0x02, 0x01, 0x04];
+
+    #[test]
+    fn second_signature_is_made_after_the_first_before_the_pin_is_dropped() {
+        let (digest, word) = ([0xabu8; 48], [0xcdu8; 48]);
+        let mut card = Script::new(&[
+            OK,
+            SERIAL_ANSWER,
+            OK,
+            &signed(&FIRST),
+            OK,
+            &signed(&SECOND),
+            OK,
+        ]);
+
+        let (outcome, second) = sign_two(
+            &mut card,
+            &request(Some(b"123456"), 0x14, &digest),
+            Some(&word),
+            &mut || true,
+        );
+
+        assert_eq!(outcome.result, Ok(FIRST.to_vec()));
+        assert_eq!(second, Some(Ok(SECOND.to_vec())));
+        // The PIN goes once more before the second signature: a key that
+        // wants it for every signature would refuse otherwise. The applet
+        // is deselected only after both.
+        assert_eq!(
+            card.sent,
+            [
+                SELECT_PIV,
+                GET_SERIAL,
+                VERIFY_123456,
+                &authenticate(&digest),
+                VERIFY_123456,
+                &authenticate(&word),
+                SELECT_MANAGEMENT
+            ]
+        );
+    }
+
+    #[test]
+    fn second_signature_of_a_key_without_pin_sends_no_pin() {
+        let (digest, word) = ([0xabu8; 48], [0xcdu8; 48]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &signed(&FIRST), &signed(&SECOND)]);
+
+        let (outcome, second) = sign_two(
+            &mut card,
+            &request(None, 0x14, &digest),
+            Some(&word),
+            &mut || true,
+        );
+
+        assert_eq!(outcome.result, Ok(FIRST.to_vec()));
+        assert_eq!(second, Some(Ok(SECOND.to_vec())));
+        assert_eq!(
+            card.sent,
+            [
+                SELECT_PIV,
+                GET_SERIAL,
+                &authenticate(&digest),
+                &authenticate(&word)
+            ]
+        );
+    }
+
+    #[test]
+    fn second_signature_that_fails_leaves_the_first_standing() {
+        let (digest, word) = ([0xabu8; 48], [0xcdu8; 48]);
+        // The key refuses the second with "security status not satisfied".
+        let mut card = Script::new(&[
+            OK,
+            SERIAL_ANSWER,
+            OK,
+            &signed(&FIRST),
+            OK,
+            &[0x69, 0x82],
+            OK,
+        ]);
+
+        let (outcome, second) = sign_two(
+            &mut card,
+            &request(Some(b"123456"), 0x14, &digest),
+            Some(&word),
+            &mut || true,
+        );
+
+        assert_eq!(outcome.result, Ok(FIRST.to_vec()));
+        assert!(outcome.pin_accepted);
+        assert!(matches!(second, Some(Err(_))), "{second:?}");
+        assert_eq!(card.sent.last().unwrap(), SELECT_MANAGEMENT);
+    }
+
+    #[test]
+    fn no_second_signature_when_the_first_is_not_made() {
+        let (digest, word) = ([0xabu8; 48], [0xcdu8; 48]);
+        // A wrong PIN, two tries left.
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &[0x63, 0xc2], OK]);
+        let (outcome, second) = sign_two(
+            &mut card,
+            &request(Some(b"123456"), 0x14, &digest),
+            Some(&word),
+            &mut || true,
+        );
+        assert_eq!(outcome.result, Err(CardError::WrongPin { tries: 2 }));
+        assert_eq!(second, None);
+        assert_eq!(
+            card.sent,
+            [SELECT_PIV, GET_SERIAL, VERIFY_123456, SELECT_MANAGEMENT]
+        );
+
+        // The request was given up before the key was asked to sign.
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, OK, OK]);
+        let (outcome, second) = sign_two(
+            &mut card,
+            &request(Some(b"123456"), 0x14, &digest),
+            Some(&word),
+            &mut || false,
+        );
+        assert_eq!(outcome.result, Err(CardError::Abandoned));
+        assert_eq!(second, None);
+        assert!(!card.sent.contains(&authenticate(&word)));
+    }
+
+    #[test]
+    fn nothing_more_is_signed_when_no_second_signature_is_asked_for() {
+        let digest = [0xabu8; 48];
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, OK, &signed(&FIRST), OK]);
+        let (outcome, second) = sign_two(
+            &mut card,
+            &request(Some(b"123456"), 0x14, &digest),
+            None,
+            &mut || true,
+        );
+        assert_eq!(outcome.result, Ok(FIRST.to_vec()));
+        assert_eq!(second, None);
+        assert_eq!(
+            card.sent,
+            [
+                SELECT_PIV,
+                GET_SERIAL,
+                VERIFY_123456,
+                &authenticate(&digest),
+                SELECT_MANAGEMENT
+            ]
+        );
     }
 }

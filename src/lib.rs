@@ -11,6 +11,7 @@ pub mod agent;
 pub mod alias;
 pub mod askpass;
 pub mod config;
+pub mod consent;
 pub mod daemon;
 pub mod i18n;
 pub mod icon;

@@ -721,6 +721,170 @@ You can edit the file by hand. The agent reads it when it starts, so restart
 the agent after that. Comments in the file are lost the next time an alias
 is saved from the dialog.
 
+The same file keeps your answers about keys that sign without a touch. Those
+records are signed by the key, so they cannot be written by hand. See
+[Where your answer is kept](#where-your-answer-is-kept).
+
+## Keys that sign without a touch
+
+The touch is a property of the key. It is set when the key is made and
+cannot be changed later:
+
+| Touch policy of the slot | What the key does |
+|---|---|
+| `always` | Waits for a touch for every signature. |
+| `cached` | Waits for a touch, then signs without one for 15 seconds. |
+| `never` | Never waits for a touch. |
+
+A key with `never` signs while nothing blinks and nothing is on screen.
+While yubihelper remembers the PIN, any program of yours can get a
+signature from it. A key with `cached` does the same in its 15 seconds.
+
+So yubihelper asks you before such a key signs, with a dialog that has two
+buttons, "OK" and "Cancel":
+
+```
+Allow use of key YubiKey #12345678 PIV 9c?
+DANGER: this key signs without a touch
+Any program of yours can then get a signature, and the key does not blink.
+This question is what stands in its way. Safer: a key made with the touch
+policy "always".
+
+Who:   ssh db (pid 41202)
+Where: root@db.example.com
+Key:   YubiKey #12345678 PIV 9c (SHA256:g2x0o/z6I1yb...)
+
+[ ] I accept the risk, don't ask me again for 90 days  [Cancel] [OK]
+```
+
+What happens with each kind of key:
+
+| Touch policy | Until you accept the risk | After you accept it |
+|---|---|---|
+| `always` | The touch dialog, no question. | — |
+| `cached` | The question. After "OK", the touch dialog if the key waits for a touch. | The touch dialog if the key waits for a touch. |
+| `never` | The question. After "OK", the signature. | The signature, with no dialog. |
+| not reported (firmware older than 5.3) | The touch dialog if the signature takes long, no question. | — |
+
+- The question comes before the PIN. "Cancel" costs you no PIN.
+- The keyboard works as in [the confirmation dialog](#the-confirmation-dialog):
+  Enter alone is "Cancel". Tab goes from "Cancel" to the box, then to "OK".
+  Space ticks the box.
+- If the question cannot be shown, for example on a machine without a
+  display, the request is refused. This does not depend on
+  [`refuse`](#refuse-which-requests-are-refused). On such a machine, answer
+  in a terminal: see [Without a display](#without-a-display-yubihelper-accept).
+
+### "I accept the risk, don't ask me again for 90 days"
+
+Tick the box and click "OK". yubihelper signs and does not ask about this
+key for 90 days. Then it asks again.
+
+It is one key that you accept: the key with this fingerprint, in this slot,
+on this YubiKey. A new key made in the same slot is asked about again.
+
+Example: your YubiKey has a key with `never` in slot `9c`, and a script
+uses it every five minutes. You tick the box once. The script then runs
+without a dialog for 90 days, and the key in slot `9a` with `always` works
+as before.
+
+To change the 90 days:
+
+```toml
+[policy]
+no_touch_accept_days = 30
+```
+
+The new number is for the answers you give from then on. An answer you gave
+before ends when it was to end.
+
+### Where your answer is kept
+
+Your answer is a record in the file where yubihelper keeps the aliases,
+`~/.config/yubihelper/aliases.toml`:
+
+```toml
+[yubikey.12345678.no_touch_accepted.9c]
+until = 1806537600
+signature = "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAABp..."
+```
+
+Any program of yours can write this file. So a line in it is not enough:
+the record is a signature made by the key it is about. When you tick the
+box, the key signs two things: what the client asked for, and the words
+"this key, in this slot of this YubiKey, may sign unasked until this time".
+yubihelper checks that signature each time the key is used.
+
+- `until` is the end of the 90 days, in seconds since 1970. It is part of
+  the signed words. A record with another `until` is not valid.
+- A record copied from another key, another slot or another YubiKey is not
+  valid.
+- No client can get such words signed: yubihelper refuses a request to sign
+  data that begins like a record.
+- If the key cannot make the second signature, the client still gets its
+  signature. The log says that your answer was not recorded, and yubihelper
+  asks again next time.
+- **To be asked again before the 90 days end**, delete the record and
+  restart the agent. A program that copied the record before can put it
+  back, and it is valid until its `until`. To be sure, use
+  [`no-touch`](#leave-such-keys-out) or make a new key in the slot.
+
+What the record does not stop:
+
+- A program that can click in the dialog for you. On X11 any program of
+  yours can do that.
+- A program that knows the PIN. It can use the key without yubihelper.
+- A key with the PIN policy `never` and the touch policy `never`. Any
+  program of yours can use such a key without yubihelper and without a PIN.
+
+### Without a display: `yubihelper accept`
+
+On a machine without a display there is no dialog and no box to tick. Run
+`yubihelper accept` in a terminal there. It asks the running agent which
+key it is about, and then asks you for the PIN:
+
+```
+$ yubihelper accept
+YubiKey #12345678 PIV 9c (SHA256:g2x0o/z6I1yb...) would sign unasked for 90 days.
+A key that signs without a touch signs for any program of yours, and the key
+does not blink. The agent asks you before each such signature. With the PIN you
+accept that risk: the agent stops asking about this key for that time.
+PIN of the YubiKey:
+YubiKey #12345678 PIV 9c signs unasked for 90 days from now
+```
+
+- The PIN is not shown while you type it. It is read from the terminal, not
+  from the standard input.
+- The YubiKey checks the PIN, also for a key that needs no PIN to sign. **A
+  wrong PIN uses up one of the tries of the YubiKey.**
+- A key with `cached` may blink and wait for a touch.
+- The record is the same as the one the box makes, and ends the same way.
+- If several keys sign without a touch, the command lists them and asks
+  for no PIN. Run it again with the fingerprint of one:
+
+  ```
+  $ yubihelper accept
+  Error: the agent says: say which key by its fingerprint: SHA256:g2x0o/z6I1yb... (YubiKey #12345678 PIV 9c), SHA256:Zk3vQ0hT9wLm... (YubiKey #12345678 PIV 9d)
+  $ yubihelper accept SHA256:g2x0o/z6I1ybGitG7EJi8eT7L7L0rWcFjwntzobCsMY
+  ```
+
+- The agent takes this only from the `yubihelper` program that it runs
+  itself, and not over a forwarded agent. A server you log in to with `-A`
+  cannot use up the tries of your PIN.
+
+### Leave such keys out
+
+To have no key that signs without a touch, add `no-touch` to `refuse`:
+
+```toml
+[policy]
+refuse = ["no-dialog", "no-touch"]
+```
+
+A key with `never` or `cached` is then not in the list of `ssh-add -l`, and
+a request to sign with it is refused. Nothing is asked. This holds for a key
+that you accepted before, too. `yubihelper accept` is refused as well.
+
 ## Certificates
 
 An SSH user certificate is a file that an authority issues for your public
@@ -935,7 +1099,8 @@ resolve_with_ssh = true  # run `ssh -G` to resolve aliases from ssh_config
 [policy]
 # Requests in this list are refused. Otherwise they are signed with a
 # warning in the dialog.
-refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch"
+refuse = ["no-dialog"]   # default; also: "unknown-data", "host-mismatch", "no-touch"
+no_touch_accept_days = 90  # default; how long "don't ask me again" holds for a key without touch
 
 [upstream]
 # The other agent: the one with the keys that are not on the YubiKey.
@@ -977,6 +1142,7 @@ has the whole order and what each line of the dialog can be trusted for.
 | `no-dialog` | the touch dialog should be shown and cannot be. The key may already blink by then. Do not touch it. On by default. |
 | `unknown-data` | the data to sign is neither an SSH login nor a signature made by `ssh-keygen -Y sign`. |
 | `host-mismatch` | the server of a login cannot be determined. Either the client announced one session and signs another, or a forwarded agent relays a login whose signed data does not name the server. An old `ssh` on the host in the middle does that. |
+| `no-touch` | the key can sign without a touch: its slot has the touch policy `never` or `cached`. Such a key is not listed either. See [Leave such keys out](#leave-such-keys-out). |
 
 `refuse = []` lets every request through to the key. The warning in the
 dialog is then the only notice you get.

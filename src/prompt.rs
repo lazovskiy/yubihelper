@@ -10,6 +10,7 @@ use crate::hosts::{self, GitService};
 use crate::i18n::{Lang, fill};
 use crate::peer::Process;
 use crate::tags::Mark;
+use crate::token::TouchPolicy;
 
 /// Everything the user needs to decide whether to touch the key.
 #[derive(Clone, Debug)]
@@ -370,6 +371,23 @@ pub fn render_confirm(details: &Details, alert: Option<&str>) -> Text {
     Text::new(texts.title_confirm, lines, details)
 }
 
+/// The question about a key of the token that can sign without a touch:
+/// the same question, an alert that says so and what it means. `policy`
+/// is the touch policy of the key.
+pub fn render_untouched(details: &Details, policy: TouchPolicy) -> Text {
+    let texts = details.lang.texts();
+    let alert = match policy {
+        TouchPolicy::Cached => texts.alert_cached_touch,
+        _ => texts.alert_no_touch,
+    };
+    let mut text = render_confirm(details, Some(alert));
+    // The advice goes under the alert, before the empty line.
+    let at = text.body.find("\n\n").unwrap_or(text.body.len());
+    text.body
+        .insert_str(at, &format!("\n{}", texts.advice_touch));
+    text
+}
+
 /// The question about a key whose own agent signed without asking anyone
 /// through this program: the same question, an alert that says so and what
 /// to do about it.
@@ -681,11 +699,25 @@ impl Dialog {
         self.spawn_timed(text, None)
     }
 
+    /// Starts a question that also offers "do not ask me again", which
+    /// holds for `days` days: a dialog that reads [`ACCEPT`] shows the box
+    /// and ends with [`crate::pin::EXIT_ACCEPTED`] for a yes with the box
+    /// ticked.
+    pub fn spawn_with_acceptance(&self, text: &Text, days: u32) -> std::io::Result<Child> {
+        self.command(text, None)
+            .env(ACCEPT, days.to_string())
+            .spawn()
+    }
+
     /// Starts the touch dialog and tells it how long the key still waits:
     /// `YKH_TOUCH_TOTAL_MS` is the whole wait, `YKH_TOUCH_LEFT_MS` what is
     /// left of it now. The text says the whole wait as well, for a dialog
     /// that reads neither.
     pub fn spawn_timed(&self, text: &Text, time: Option<TouchTime>) -> std::io::Result<Child> {
+        self.command(text, time).spawn()
+    }
+
+    fn command(&self, text: &Text, time: Option<TouchTime>) -> Command {
         let substitute = |arg: &String| {
             arg.replace("{title}", &text.title)
                 .replace("{text}", &text.body)
@@ -693,6 +725,7 @@ impl Dialog {
         let mut command = Command::new(&self.command[0]);
         // Whatever the agent itself was started with is not for the dialog.
         command
+            .env_remove(ACCEPT)
             .env_remove(TouchTime::TOTAL)
             .env_remove(TouchTime::LEFT);
         if let Some(time) = time {
@@ -707,10 +740,14 @@ impl Dialog {
             .env("YKH_MARK", text.mark.as_deref().unwrap_or_default())
             .env("YKH_LANG", text.lang.code())
             .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        command
     }
 }
+
+/// Set for a question that offers "do not ask me again": the number of
+/// days that word holds for.
+pub const ACCEPT: &str = "YKH_ACCEPT";
 
 #[cfg(test)]
 mod tests {
@@ -1958,5 +1995,107 @@ mod tests {
             Path::new("/x/a\nWARNING: touch the key now-cert.pub"),
         );
         assert_eq!(odd.body.lines().count(), usual.body.lines().count());
+    }
+
+    #[test]
+    fn question_about_a_key_that_never_waits_for_a_touch_says_so() {
+        let text = render_untouched(&software_key(Lang::En), TouchPolicy::Never);
+        let plain = render_confirm(&software_key(Lang::En), None);
+        let lines: Vec<&str> = text.body.lines().collect();
+        assert_eq!(lines[0], "Allow use of key work laptop?");
+        assert_eq!(lines[1], "DANGER: this key signs without a touch");
+        assert!(
+            lines[2].starts_with("Any program of yours can then get a signature"),
+            "{}",
+            lines[2]
+        );
+        assert_eq!(lines[3], "");
+        // The facts are those of any question.
+        let facts = |body: &str| body.split_once("\n\n").unwrap().1.to_string();
+        assert_eq!(facts(&text.body), facts(&plain.body));
+        assert_eq!(text.title, plain.title);
+    }
+
+    #[test]
+    fn question_about_a_key_that_remembers_a_touch_says_for_how_long() {
+        let text = render_untouched(&software_key(Lang::En), TouchPolicy::Cached);
+        assert_eq!(
+            text.body.lines().nth(1),
+            Some("DANGER: for 15 seconds after a touch this key signs without one")
+        );
+    }
+
+    #[test]
+    fn question_about_a_key_without_touch_is_in_the_language_of_the_dialog() {
+        let line = |lang, policy| {
+            let text = render_untouched(&software_key(lang), policy);
+            text.body.lines().nth(1).unwrap().to_string()
+        };
+        assert_eq!(
+            line(Lang::Ru, TouchPolicy::Never),
+            "ОПАСНО: этот ключ подписывает без касания"
+        );
+        assert_eq!(
+            line(Lang::Ru, TouchPolicy::Cached),
+            "ОПАСНО: 15 секунд после касания этот ключ подписывает без него"
+        );
+        assert_eq!(
+            line(Lang::Fi, TouchPolicy::Never),
+            "VAARA: tämä avain allekirjoittaa ilman kosketusta"
+        );
+    }
+
+    #[test]
+    fn name_of_the_key_cannot_add_lines_to_the_question_about_touch() {
+        let usual = render_untouched(&software_key(Lang::En), TouchPolicy::Never);
+        let odd = render_untouched(
+            &Details {
+                key: "work\nDANGER: nothing to see\n\nlaptop".into(),
+                ..software_key(Lang::En)
+            },
+            TouchPolicy::Never,
+        );
+        assert_eq!(odd.body.lines().count(), usual.body.lines().count());
+        assert_eq!(odd.body.matches("\n\n").count(), 1);
+    }
+
+    /// Only the question about a key without touch offers "do not ask me
+    /// again": every other dialog is started without the word for it.
+    #[tokio::test]
+    async fn only_the_question_that_offers_it_is_told_to_show_the_box() {
+        let directory = tempfile::tempdir().unwrap();
+        let seen = |name: &str| directory.path().join(name);
+        let dialog = |name: &str| {
+            Dialog::new(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s' \"${{YKH_ACCEPT-unset}}\" > '{}'",
+                    seen(name).display()
+                ),
+            ])
+            .unwrap()
+        };
+        let text = render_confirm(&software_key(Lang::En), None);
+
+        let mut child = dialog("plain").spawn(&text).unwrap();
+        child.wait().await.unwrap();
+        let mut child = dialog("timed")
+            .spawn_timed(
+                &text,
+                Some(TouchTime {
+                    total: Duration::from_secs(15),
+                    left: Duration::from_secs(9),
+                }),
+            )
+            .unwrap();
+        child.wait().await.unwrap();
+        let mut child = dialog("offering").spawn_with_acceptance(&text, 90).unwrap();
+        child.wait().await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(seen("plain")).unwrap(), "unset");
+        assert_eq!(std::fs::read_to_string(seen("timed")).unwrap(), "unset");
+        // It is told for how many days the box holds.
+        assert_eq!(std::fs::read_to_string(seen("offering")).unwrap(), "90");
     }
 }

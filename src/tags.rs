@@ -13,6 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use crate::peer::ProcessId;
 use crate::wire::{self, take_string};
 
@@ -156,15 +158,27 @@ fn malformed() -> io::Error {
 /// Sends an extension request and returns the body of the answer, which
 /// is to be no longer than `max_len` with its header.
 pub(crate) fn ask(
-    mut stream: UnixStream,
+    stream: UnixStream,
     extension: &str,
     body: &[u8],
     max_len: usize,
 ) -> io::Result<Vec<u8>> {
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    ask_for(&stream, extension, body, max_len, REQUEST_TIMEOUT)
+}
 
-    let mut message = vec![wire::EXTENSION];
+/// As [`ask`], for a request the agent may take `timeout` to answer, over
+/// a connection that stays open for the next one.
+pub(crate) fn ask_for(
+    mut stream: &UnixStream,
+    extension: &str,
+    body: &[u8],
+    max_len: usize,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let mut message = Zeroizing::new(vec![wire::EXTENSION]);
     message.extend_from_slice(&(extension.len() as u32).to_be_bytes());
     message.extend_from_slice(extension.as_bytes());
     message.extend_from_slice(body);
