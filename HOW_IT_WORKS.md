@@ -221,8 +221,9 @@ Two more rules:
   kernel who connected. It does not rely on the permissions of the socket
   file.
 - **A signature for an abandoned request is thrown away.** That is a request
-  you cancelled, or one whose client went away. This holds even if you touch
-  the key afterwards.
+  you cancelled, one whose client went away, or one that was waiting when
+  the screen was locked or the computer went to sleep (Linux). This holds
+  even if the key is touched afterwards.
 - **No dialog, no signature.** If the touch dialog should be shown and
   cannot be, the signature is not handed out, unless you change the
   [policy](USAGE.md#configuration).

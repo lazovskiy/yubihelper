@@ -99,6 +99,7 @@ struct Harness {
     /// Where the `ssh-agent` with the software keys listens.
     other: PathBuf,
     token: Arc<SoftToken>,
+    agent: Arc<Agent>,
     _ssh_agent: Child,
 }
 
@@ -197,12 +198,14 @@ impl Harness {
             dialog: Dialog::new(vec![dialog]),
         };
         let listener = agent::bind(&socket).unwrap();
-        tokio::spawn(Agent::with_upstream(token.clone(), settings, upstream).serve(listener));
+        let agent = Agent::with_upstream(token.clone(), settings, upstream);
+        tokio::spawn(agent.clone().serve(listener));
         Self {
             dir,
             socket,
             other: other_socket,
             token,
+            agent,
             _ssh_agent: ssh_agent,
         }
     }
@@ -1060,4 +1063,40 @@ async fn key_limited_to_a_host_works_through_this_agent() {
         .await
         .expect("login succeeds");
     assert!(output.contains("logged-in"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_takes_the_question_off_the_screen_and_answers_no() {
+    let harness = Harness::start(Confirm::Always, Answer::Stay).await;
+    harness.other_key("laptop", OTHER_KEY).await;
+
+    let mut command = harness.sign_command("laptop", "note");
+    let client = tokio::spawn(async move { run(&mut command).await });
+    eventually("the question is asked", || harness.questions().len() == 1).await;
+    let question = std::fs::read_dir(harness.dir.path())
+        .unwrap()
+        .find_map(|entry| {
+            entry
+                .ok()?
+                .file_name()
+                .to_str()?
+                .strip_prefix("asked.")?
+                .parse::<u32>()
+                .ok()
+        })
+        .expect("the process of the question");
+    assert!(process_is_alive(question));
+
+    let locked_at = std::time::Instant::now();
+    harness.agent.session_locked();
+
+    // Refused at once, not when the question gives up.
+    client.await.unwrap().expect_err("refused");
+    assert!(
+        locked_at.elapsed() < Duration::from_secs(2),
+        "the refusal took {:?}",
+        locked_at.elapsed()
+    );
+    eventually("the question is closed", || !process_is_alive(question)).await;
+    assert!(!harness.path("note.sig").exists());
 }

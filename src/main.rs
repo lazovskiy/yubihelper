@@ -560,7 +560,10 @@ fn run_agent(config: &Config, options: AgentOptions) -> anyhow::Result<()> {
         let listener = agent::listen(listener)?;
         log::info!("listening on {}", path.display());
         #[cfg(target_os = "linux")]
-        tokio::spawn(session::forget_when_locked(move || token.forget()));
+        {
+            let agent = agent.clone();
+            tokio::spawn(session::tell_when_locked(move || agent.session_locked()));
+        }
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut hangup = signal(SignalKind::hangup())?;

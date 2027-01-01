@@ -1,7 +1,8 @@
 //! Notices that the screen was locked or the computer goes to sleep.
 //!
 //! The one who walks up to a locked or sleeping computer is not known to be
-//! the one who typed the PIN. So the PIN is forgotten when:
+//! the one who typed the PIN. So the PIN is forgotten, and the requests that
+//! wait for a PIN or a touch are refused, when:
 //!
 //! * a session of this user is locked: logind sets `LockedHint` of the
 //!   session when the desktop says so (GNOME and KDE do), and sends `Lock`
@@ -29,9 +30,9 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// How long to wait before connecting to the system bus again.
 const RETRY: Duration = Duration::from_secs(30);
 
-/// Calls `forget` whenever a session of this user is locked or the computer
+/// Calls `locked` whenever a session of this user is locked or the computer
 /// is about to sleep. Never returns.
-pub async fn forget_when_locked(forget: impl Fn()) {
+pub async fn tell_when_locked(locked: impl Fn()) {
     // SAFETY: getuid takes nothing, touches no memory and cannot fail.
     let uid = unsafe { libc::getuid() };
     loop {
@@ -42,10 +43,12 @@ pub async fn forget_when_locked(forget: impl Fn()) {
         match watch {
             Ok(watch) => {
                 log::info!("watching logind for a locked session and for sleep");
-                let error = watch.run(&forget).await;
+                let error = watch.run(&locked).await;
                 // What logind says from here on is not heard.
-                forget();
-                log::warn!("no longer watching logind, the PIN is forgotten: {error}");
+                locked();
+                log::warn!(
+                    "no longer watching logind, the PIN is forgotten and waiting requests are refused: {error}"
+                );
             }
             Err(e) => log::warn!("a locked screen will not make the agent forget the PIN: {e}"),
         }
@@ -91,8 +94,8 @@ impl Watch {
         })
     }
 
-    /// Calls `forget` for every lock and every sleep, until the bus is gone.
-    pub async fn run(mut self, forget: &impl Fn()) -> zbus::Error {
+    /// Calls `locked` for every lock and every sleep, until the bus is gone.
+    pub async fn run(mut self, locked: &impl Fn()) -> zbus::Error {
         loop {
             let signal = match self.signals.try_next().await {
                 Ok(Some(signal)) => signal,
@@ -100,13 +103,13 @@ impl Watch {
                 Err(e) => return e,
             };
             if let Some(why) = self.reason(&signal).await {
-                log::info!("{why}: the PIN is forgotten");
-                forget();
+                log::info!("{why}: the PIN is forgotten, waiting requests are refused");
+                locked();
             }
         }
     }
 
-    /// Why `signal` makes the agent forget the PIN, if it does.
+    /// Why `signal` counts as a lock, if it does.
     async fn reason(&self, signal: &Message) -> Option<&'static str> {
         let header = signal.header();
         let body = signal.body();

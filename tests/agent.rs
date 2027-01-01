@@ -48,6 +48,8 @@ struct SoftToken {
     busy: AtomicBool,
     overlaps: AtomicUsize,
     signatures: AtomicUsize,
+    /// How many times the token was told to forget the PIN.
+    forgets: AtomicUsize,
 }
 
 impl Token for SoftToken {
@@ -101,6 +103,10 @@ impl Token for SoftToken {
         self.busy.store(false, Ordering::SeqCst);
         result
     }
+
+    fn forget(&self) {
+        self.forgets.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// What the stand-in dialog does once it is on screen.
@@ -118,6 +124,7 @@ struct Harness {
     dir: TempDir,
     socket: PathBuf,
     token: Arc<SoftToken>,
+    agent: Arc<Agent>,
 }
 
 impl Harness {
@@ -167,6 +174,7 @@ impl Harness {
             busy: AtomicBool::new(false),
             overlaps: AtomicUsize::new(0),
             signatures: AtomicUsize::new(0),
+            forgets: AtomicUsize::new(0),
         });
         // From here on the private key exists only inside the token.
         std::fs::remove_file(path("key")).unwrap();
@@ -210,8 +218,14 @@ impl Harness {
         };
         let socket = path("agent.sock");
         let listener = agent::bind(&socket).unwrap();
-        tokio::spawn(Agent::new(token.clone(), settings).serve(listener));
-        Self { dir, socket, token }
+        let agent = Agent::new(token.clone(), settings);
+        tokio::spawn(agent.clone().serve(listener));
+        Self {
+            dir,
+            socket,
+            token,
+            agent,
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -2035,4 +2049,162 @@ async fn host_behind_a_jump_host_has_the_name_the_user_typed() {
     assert_eq!(dialogs.len(), 2, "one dialog per hop");
     let jump = dialog_of_hop(&dialogs, true);
     assert!(jump.contains("\n      дальше: app (127.0.0.1)\n"), "{jump}");
+}
+
+/// The public key of the token, where `ssh-keygen -Y sign` looks for it.
+fn write_public_key(harness: &Harness) {
+    std::fs::write(
+        harness.path("key.pub"),
+        harness.token.key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_refuses_the_request_that_waits_for_a_touch() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_secs(2),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    write_public_key(&harness);
+
+    let mut command = harness.sign_command("message");
+    let client = tokio::spawn(async move { run(&mut command).await });
+    eventually("the dialog is shown", || harness.dialogs().len() == 1).await;
+    let dialog = harness.dialogs()[0].0;
+
+    let locked_at = Instant::now();
+    harness.agent.session_locked();
+
+    // The client is refused at once, not when the key stops waiting.
+    let refused = client.await.unwrap();
+    assert!(refused.is_err(), "the client got {refused:?}");
+    assert!(
+        locked_at.elapsed() < Duration::from_secs(1),
+        "the refusal took {:?}",
+        locked_at.elapsed()
+    );
+    eventually("the dialog is closed", || !process_is_alive(dialog)).await;
+
+    // Somebody touches the key of the locked computer: the signature is
+    // made, and it reaches nobody.
+    eventually("the key stops waiting", || {
+        harness.token.signatures.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!harness.path("message.sig").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_refuses_the_request_that_waits_for_the_pin() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    harness.token.asks_for_pin.store(true, Ordering::SeqCst);
+    std::fs::write(harness.path("pin-stay"), "").unwrap();
+    write_public_key(&harness);
+
+    let mut command = harness.sign_command("letter");
+    let client = tokio::spawn(async move { run(&mut command).await });
+    eventually("the PIN dialog is shown", || {
+        !pin_dialogs(&harness).is_empty()
+    })
+    .await;
+    let dialog = pin_dialogs(&harness)[0].0;
+
+    let locked_at = Instant::now();
+    harness.agent.session_locked();
+
+    // The client is refused at once, not when the dialog gives up.
+    let refused = client.await.unwrap();
+    assert!(refused.is_err(), "the client got {refused:?}");
+    assert!(
+        locked_at.elapsed() < Duration::from_secs(2),
+        "the refusal took {:?}",
+        locked_at.elapsed()
+    );
+    eventually("the PIN dialog is closed", || !process_is_alive(dialog)).await;
+    // The key was not given a PIN and was not asked to sign.
+    assert!(harness.token.pins.lock().unwrap().is_empty());
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 0);
+    assert!(harness.dialogs().is_empty(), "no touch dialog was shown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_refuses_the_request_that_waits_for_its_turn() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_secs(2),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    write_public_key(&harness);
+
+    let mut first = harness.sign_command("first");
+    let first = tokio::spawn(async move { run(&mut first).await });
+    eventually("the dialog of the first is shown", || {
+        harness.dialogs().len() == 1
+    })
+    .await;
+    // The second has no dialog: the key is busy with the first.
+    let mut second = harness.sign_command("second");
+    let second = tokio::spawn(async move { run(&mut second).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.dialogs().len(), 1);
+
+    harness.agent.session_locked();
+
+    assert!(first.await.unwrap().is_err());
+    assert!(second.await.unwrap().is_err());
+    // The key ends the wait of the first. The second never gets to it.
+    eventually("the key stops waiting", || {
+        harness.token.signatures.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.token.signatures.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.dialogs().len(), 1, "no dialog for the second");
+    assert!(!harness.path("first.sig").exists());
+    assert!(!harness.path("second.sig").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_that_comes_after_the_lock_is_served() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    write_public_key(&harness);
+
+    // Locked with nothing waiting, and locked again: each lock gives up
+    // only what waited when it came.
+    harness.agent.session_locked();
+    harness.agent.session_locked();
+
+    run(&mut harness.sign_command("message"))
+        .await
+        .expect("signing succeeds");
+    assert!(harness.signature_is_valid("message").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_makes_the_token_forget_the_pin() {
+    let harness = Harness::start(
+        TouchPolicy::Always,
+        Duration::from_millis(300),
+        DialogBehaviour::Stay,
+    )
+    .await;
+    assert_eq!(harness.token.forgets.load(Ordering::SeqCst), 0);
+
+    harness.agent.session_locked();
+
+    assert_eq!(harness.token.forgets.load(Ordering::SeqCst), 1);
 }

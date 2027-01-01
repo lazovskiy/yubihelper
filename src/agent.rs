@@ -135,6 +135,57 @@ pub struct Agent {
     /// The certificates the user was told are out of date. A renewed file
     /// holds another certificate.
     stale_told: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
+    /// Cancelled when the screen is locked or the computer goes to sleep,
+    /// and replaced then: the requests that came before the lock are given
+    /// up, those that come after it are not.
+    unlocked: std::sync::Mutex<CancellationToken>,
+}
+
+/// Says when nobody should get the answer to a request any more: its
+/// client went away, or the screen was locked while it waited.
+#[derive(Clone)]
+struct Cancel {
+    /// Cancelled in both cases.
+    token: CancellationToken,
+    /// Cancelled by the lock alone.
+    lock: CancellationToken,
+}
+
+impl Cancel {
+    /// For a request that arrives while `lock` is not cancelled.
+    fn until(lock: CancellationToken) -> Self {
+        Self {
+            token: lock.child_token(),
+            lock,
+        }
+    }
+
+    /// Why the request is given up.
+    fn why(&self) -> &'static str {
+        if self.lock.is_cancelled() {
+            "the screen was locked or the computer goes to sleep"
+        } else {
+            "the client went away"
+        }
+    }
+}
+
+/// A request that only its client can give up: no lock reaches it.
+impl From<CancellationToken> for Cancel {
+    fn from(token: CancellationToken) -> Self {
+        Self {
+            token,
+            lock: CancellationToken::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Cancel {
+    type Target = CancellationToken;
+
+    fn deref(&self) -> &CancellationToken {
+        &self.token
+    }
 }
 
 /// How long a window that only tells of something stays when nobody
@@ -260,7 +311,22 @@ impl Agent {
             files,
             telling: Arc::default(),
             stale_told: Arc::default(),
+            unlocked: std::sync::Mutex::default(),
         })
+    }
+
+    /// The screen is locked or the computer goes to sleep: whoever is at
+    /// the machine from now on is not known to be the user.
+    ///
+    /// The PIN is forgotten, and every request that waits is refused: one
+    /// in the queue, one with a dialog on screen, one whose key waits for a
+    /// touch. The dialogs are closed. A key that blinks keeps blinking, as
+    /// nothing can stop it, but the signature of a touch goes nowhere. The
+    /// requests that come after this are served as before.
+    pub fn session_locked(&self) {
+        let before = std::mem::take(&mut *locked(&self.unlocked));
+        before.cancel();
+        self.token.forget();
     }
 
     /// Accepts connections until the listener fails for good.
@@ -321,7 +387,7 @@ impl Agent {
             // An answer may take as long as a touch, or as the other agent
             // takes: meanwhile the client is watched, and its going away
             // ends the work.
-            let cancel = CancellationToken::new();
+            let cancel = Cancel::until(locked(&self.unlocked).clone());
             let response = {
                 let work = self.respond(&mut session, &mut frame, cancel.clone());
                 tokio::pin!(work);
@@ -362,8 +428,9 @@ impl Agent {
         &self,
         session: &mut Session,
         frame: &mut [u8],
-        cancel: CancellationToken,
+        cancel: impl Into<Cancel>,
     ) -> Vec<u8> {
+        let cancel = cancel.into();
         match frame.first().copied() {
             Some(wire::SIGN_REQUEST) => self.sign_message(session, frame, cancel).await,
             Some(wire::REQUEST_IDENTITIES) => self.list(session, &cancel).await,
@@ -410,7 +477,7 @@ impl Agent {
         &self,
         session: &mut Session,
         message: &[u8],
-        cancel: &CancellationToken,
+        cancel: &Cancel,
         limit: Option<Duration>,
     ) -> Option<Vec<u8>> {
         let link = self.other(session).await?;
@@ -425,7 +492,7 @@ impl Agent {
                     None => call.await,
                 }
             } => answer,
-            _ = cancel.cancelled() => Err(io::Error::other("the client went away")),
+            _ = cancel.cancelled() => Err(io::Error::other(cancel.why())),
         };
         match answer {
             Ok(answer) => Some(answer),
@@ -444,7 +511,7 @@ impl Agent {
 
     /// The keys of the token and, after them, those of the other agent. A
     /// key both have is the token's: its use is the one that is seen.
-    async fn list(&self, session: &mut Session, cancel: &CancellationToken) -> Vec<u8> {
+    async fn list(&self, session: &mut Session, cancel: &Cancel) -> Vec<u8> {
         let own = self.keys().await;
         let other_answered = self.ask_other_for_keys(session, cancel).await;
         let own = match own {
@@ -582,7 +649,7 @@ impl Agent {
 
     /// Asks the other agent for its keys and keeps them with the session.
     /// Tells whether it answered with a list.
-    async fn ask_other_for_keys(&self, session: &mut Session, cancel: &CancellationToken) -> bool {
+    async fn ask_other_for_keys(&self, session: &mut Session, cancel: &Cancel) -> bool {
         session.other_keys.clear();
         let answer = self
             .relay(
@@ -601,12 +668,7 @@ impl Agent {
         }
     }
 
-    async fn extension(
-        &self,
-        session: &mut Session,
-        frame: &[u8],
-        cancel: &CancellationToken,
-    ) -> Vec<u8> {
+    async fn extension(&self, session: &mut Session, frame: &[u8], cancel: &Cancel) -> Vec<u8> {
         let Ok(Request::Extension(extension)) = Request::decode(&mut &frame[..]) else {
             log::debug!("undecodable extension request");
             return failure();
@@ -706,12 +768,7 @@ impl Agent {
 
     /// A signature request: for the token when the key is its own, for the
     /// other agent otherwise.
-    async fn sign_message(
-        &self,
-        session: &mut Session,
-        frame: &[u8],
-        cancel: CancellationToken,
-    ) -> Vec<u8> {
+    async fn sign_message(&self, session: &mut Session, frame: &[u8], cancel: Cancel) -> Vec<u8> {
         // A certificate for a key of the token: the client names the
         // certificate, the signature is made with the key, as `ssh-agent`
         // does. Whether the certificate is any good is for the server.
@@ -775,7 +832,7 @@ impl Agent {
         frame: &[u8],
         blob: &[u8],
         data: &[u8],
-        cancel: CancellationToken,
+        cancel: Cancel,
     ) -> Result<Vec<u8>, Refusal> {
         let listed = |session: &Session| {
             session
@@ -840,18 +897,14 @@ impl Agent {
     ///
     /// Anything but a yes is a no: a question that could not be put on
     /// screen was not answered.
-    async fn confirm(
-        &self,
-        text: &prompt::Text,
-        cancel: &CancellationToken,
-    ) -> Result<(), Refusal> {
+    async fn confirm(&self, text: &prompt::Text, cancel: &Cancel) -> Result<(), Refusal> {
         let dialog = self.upstream.dialog.as_ref().ok_or(Refusal::OtherAgent(
             "there is no dialog to ask the user with",
         ))?;
         // One dialog at a time, as with the touch.
         let _reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
-            _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
+            _ = cancel.cancelled() => return Err(Refusal::Cancelled(cancel.why())),
         };
         log::debug!("the question of that request:\n{}", text.body);
         let mut child = dialog
@@ -861,7 +914,7 @@ impl Agent {
             status = child.wait() => status,
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
-                return Err(Refusal::Cancelled("the client went away"));
+                return Err(Refusal::Cancelled(cancel.why()));
             }
         };
         match status.map(|status| (status.code(), status)) {
@@ -876,12 +929,7 @@ impl Agent {
         }
     }
 
-    async fn sign(
-        &self,
-        session: &Session,
-        request: SignRequest,
-        cancel: CancellationToken,
-    ) -> Response {
+    async fn sign(&self, session: &Session, request: SignRequest, cancel: Cancel) -> Response {
         match self.try_sign(session, request, cancel).await {
             Ok(signature) => Response::SignResponse(signature),
             Err(e) => {
@@ -895,7 +943,7 @@ impl Agent {
         &self,
         session: &Session,
         request: SignRequest,
-        cancel: CancellationToken,
+        cancel: Cancel,
     ) -> Result<Signature, Refusal> {
         let PublicCredential::Key(key) = request.credential else {
             return Err(Refusal::Certificate);
@@ -928,7 +976,7 @@ impl Agent {
 
         let reservation = tokio::select! {
             guard = self.signing.clone().lock_owned() => guard,
-            _ = cancel.cancelled() => return Err(Refusal::Cancelled("the client went away")),
+            _ = cancel.cancelled() => return Err(Refusal::Cancelled(cancel.why())),
         };
 
         // Cancelled when the request is given up for any reason: with the
@@ -985,7 +1033,7 @@ impl Agent {
                     DialogEnd::Dismissed => "dismissed in the dialog",
                     DialogEnd::NotShown => "the touch dialog could not be shown",
                 },
-                _ = cancel.cancelled() => break "the client went away",
+                _ = cancel.cancelled() => break cancel.why(),
             }
         };
 
