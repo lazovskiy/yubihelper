@@ -1169,8 +1169,13 @@ dialog is then the only notice you get.
 
 ## Limitations
 
-- **Key types:** RSA 1024/2048 and ECDSA P-256/P-384. The `yubikey` crate
-  that yubihelper is built on does not support RSA 3072/4096 or Ed25519.
+- **Key types:** RSA 1024/2048 and ECDSA P-256/P-384. Ed25519 and RSA
+  3072/4096 need a YubiKey with firmware 5.7 or newer: older firmware cannot
+  hold such keys.
+- **An Ed25519 key signs at most 3062 bytes.** The YubiKey signs the message
+  itself with such a key, not a digest of it, and takes no more. A login
+  and `ssh-keygen -Y sign` are far below that. A longer request is refused
+  before the PIN is asked for.
 - **RSA signatures:** `rsa-sha2-256` and `rsa-sha2-512` only. No SHA-1.
 - **Certificates:** only the files `~/.ssh/*-cert.pub` are looked at, see
   [Certificates](#certificates). `ssh-add` cannot hand a certificate for a
