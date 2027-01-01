@@ -19,7 +19,7 @@ use crate::i18n::Lang;
 use crate::pin::{Pin, PinEntry};
 use crate::prompt::Text;
 use crate::token::encoding::{self, SSH_AGENT_RSA_SHA2_256};
-use crate::token::piv::{open, parse_slot, read_slots, release, slot_name};
+use crate::token::piv::{SlotKey, open, parse_slot, read_slots, release, slot_name};
 
 /// Longer than the key's own touch timeout.
 const SIGN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,6 +72,14 @@ pub fn run(command: Command, serial: Option<u32>) -> anyhow::Result<()> {
         } => cancel_probe(strategy, &slot, Duration::from_secs(delay), serial),
         Command::SignChild { slot, serial } => sign_child(&slot, serial),
     }
+}
+
+/// The key type as the `yubikey` library names it: the probe signs through
+/// that library, which knows no key type of firmware 5.7.
+fn probed(key: &SlotKey) -> anyhow::Result<AlgorithmId> {
+    AlgorithmId::try_from(key.algorithm.id())
+        .ok()
+        .with_context(|| format!("the probe cannot sign with a {} key", key.key.algorithm()))
 }
 
 /// What the probe signs with.
@@ -141,7 +149,7 @@ fn cancel_probe(
     let subject = Subject {
         serial,
         slot,
-        algorithm: key.algorithm,
+        algorithm: probed(&key)?,
         input: encoding::sign_input(&key.key, b"yubihelper probe", SSH_AGENT_RSA_SHA2_256)?,
         pin,
     };
@@ -353,7 +361,7 @@ fn sign_child(slot: &str, serial: u32) -> anyhow::Result<()> {
     let subject = Subject {
         serial: Serial(serial),
         slot,
-        algorithm: key.algorithm,
+        algorithm: probed(&key)?,
         input: encoding::sign_input(&key.key, b"yubihelper probe", SSH_AGENT_RSA_SHA2_256)?,
         pin: (!pin.is_empty()).then(|| Pin::new(pin.to_owned())),
     };

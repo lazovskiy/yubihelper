@@ -158,7 +158,7 @@ A dialog with the same three emoji appears. Read it, then touch the key.
 - **You cannot interrupt a key that waits for a touch.** After "Cancel" the
   client is refused at once, but the key stays busy for about 15 seconds.
 - **Supported keys on the YubiKey:** RSA 1024/2048 and ECDSA P-256/P-384.
-  Not supported: Ed25519, RSA 3072/4096.
+  With firmware 5.7 or newer also Ed25519 and RSA 3072/4096.
 - **SSH user certificates work.** Put the certificate of a YubiKey key in
   `~/.ssh` as `NAME-cert.pub`, and yubihelper offers it. The dialog says how
   long the certificate is still good for, and a window tells you when it has

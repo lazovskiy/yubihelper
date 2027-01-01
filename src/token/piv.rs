@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, Signature};
 use yubikey::certificate::Certificate;
-use yubikey::piv::{self, AlgorithmId, RetiredSlotId, SlotId};
+use yubikey::piv::{RetiredSlotId, SlotId};
 use yubikey::reader::Context;
 use yubikey::{PinPolicy, Serial, TouchPolicy as PivTouchPolicy, YubiKey};
 
-use super::card::{self, CardError};
+use super::card::{self, AlgorithmId, CardError};
 use super::encoding::{self, rsa_modulus_len};
 use super::{Attendant, KeyInfo, PinAsk, Stage, Token, TokenError, TouchPolicy};
 use crate::alias::{Aliases, Names};
@@ -87,6 +87,9 @@ pub struct PivToken {
     device: Mutex<()>,
     /// The devices seen when they were last looked at, `None` before that.
     inventory: Mutex<Option<Vec<Inventory>>>,
+    /// Devices that did not tell the policies of their keys when they were
+    /// read: they are read again at the next look.
+    reread: Mutex<Vec<Serial>>,
 }
 
 impl PivToken {
@@ -111,6 +114,7 @@ impl PivToken {
             acceptance_days: consent::DEFAULT_DAYS,
             device: Mutex::new(()),
             inventory: Mutex::new(None),
+            reread: Mutex::new(Vec::new()),
         })
     }
 
@@ -166,16 +170,20 @@ impl PivToken {
     fn refresh(&self, yubikeys: &mut [YubiKey]) -> Vec<SlotKey> {
         let mut inventory = self.inventory();
         let mut known = inventory.take().unwrap_or_default();
+        let mut reread = locked(&self.reread);
         let mut present = Vec::new();
         for yubikey in yubikeys {
             let serial = yubikey.serial();
-            let seen = known.iter().position(|device| device.serial == serial);
-            present.push(match seen {
+            present.push(match remembered(&known, &reread, serial) {
                 Some(at) => known.swap_remove(at),
-                None => Inventory {
-                    serial,
-                    keys: read_slots(yubikey, &self.slots),
-                },
+                None => {
+                    let (keys, told) = read_device(yubikey, &self.slots);
+                    reread.retain(|device| *device != serial);
+                    if !told {
+                        reread.push(serial);
+                    }
+                    Inventory { serial, keys }
+                }
             });
         }
         let keys = present
@@ -208,6 +216,16 @@ impl PivToken {
     fn label(&self, key: &SlotKey) -> String {
         self.aliases.label(key.serial, &slot_name(key.slot))
     }
+}
+
+/// Where in `known` the device `serial` is, when what is known of it can be
+/// used as it is. A device in `reread` is not: its keys are there, but not
+/// what the slots say of the PIN and the touch.
+fn remembered(known: &[Inventory], reread: &[Serial], serial: Serial) -> Option<usize> {
+    known
+        .iter()
+        .position(|device| device.serial == serial)
+        .filter(|_| !reread.contains(&serial))
 }
 
 /// The keys to offer out of the keys of every device, in their order. A key
@@ -317,7 +335,7 @@ impl Token for PivToken {
             &card::Request {
                 serial: slot_key.serial,
                 pin: Some(pin.as_bytes()),
-                algorithm: slot_key.algorithm.into(),
+                algorithm: slot_key.algorithm.id(),
                 slot: slot_key.slot.into(),
                 input: &input,
             },
@@ -470,7 +488,7 @@ impl PivToken {
                 &card::Request {
                     serial: device,
                     pin: pin.as_ref().map(|(pin, _)| pin.as_bytes()),
-                    algorithm: slot_key.algorithm.into(),
+                    algorithm: slot_key.algorithm.id(),
                     slot: slot_key.slot.into(),
                     input: &input,
                 },
@@ -675,8 +693,16 @@ fn touch_of(reported: Option<PivTouchPolicy>) -> TouchPolicy {
 
 /// Reads the certificate of every listed slot and derives the SSH public key.
 pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
+    read_device(yubikey, slots).0
+}
+
+/// As [`read_slots`], and whether the device could be asked what the slots
+/// say of the PIN and the touch. A device that could not be is worth
+/// another look: until then a key that signs without a touch is not known
+/// to be one.
+fn read_device(yubikey: &mut YubiKey, slots: &[SlotId]) -> (Vec<SlotKey>, bool) {
     let serial = yubikey.serial();
-    let mut keys = Vec::new();
+    let mut found = Vec::new();
     for &slot in slots {
         // An empty slot has no certificate; that is not worth reporting.
         let Ok(certificate) = Certificate::read(yubikey, slot) else {
@@ -688,15 +714,14 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
             spki.subject_public_key.raw_bytes(),
         )
         .and_then(|key| Ok((algorithm_of(&key)?, key)));
-        let (algorithm, key) = match converted {
-            Ok(pair) => pair,
-            Err(e) => {
-                log::warn!("PIV slot {}: key skipped: {e}", slot_name(slot));
-                continue;
-            }
-        };
-        let policy = piv::metadata(yubikey, slot).ok().and_then(|m| m.policy);
-        let touch = touch_of(policy.map(|(_, touch)| touch));
+        match converted {
+            Ok((algorithm, key)) => found.push((slot, algorithm, key)),
+            Err(e) => log::warn!("PIV slot {}: key skipped: {e}", slot_name(slot)),
+        }
+    }
+    let (policies, told) = policies_of(yubikey.name(), serial.0, &found);
+    let mut keys = Vec::new();
+    for ((slot, algorithm, key), (pin_policy, touch)) in found.into_iter().zip(policies) {
         log::info!(
             "PIV slot {}: {} {}, touch {touch:?}",
             slot_name(slot),
@@ -717,19 +742,60 @@ pub fn read_slots(yubikey: &mut YubiKey, slots: &[SlotId]) -> Vec<SlotKey> {
             algorithm,
             key,
             comment: format!("YubiKey #{serial} PIV {}", slot_name(slot)),
-            pin_policy: policy.map(|(pin, _)| pin),
+            pin_policy,
             touch,
         });
     }
-    keys
+    (keys, told)
+}
+
+/// The PIN policy and the touch policy of each of the slots in `found`, as
+/// the device `serial` in `reader` tells them, and whether it could be
+/// asked. Until it can, its keys are used as those of a firmware that does
+/// not tell.
+fn policies_of(
+    reader: &str,
+    serial: u32,
+    found: &[(SlotId, AlgorithmId, KeyData)],
+) -> (Vec<(Option<PinPolicy>, TouchPolicy)>, bool) {
+    // No key, nothing to ask.
+    if found.is_empty() {
+        return (Vec::new(), true);
+    }
+    let slots: Vec<u8> = found.iter().map(|(slot, ..)| (*slot).into()).collect();
+    match card::metadata_on_reader(reader, serial, &slots) {
+        Ok(told) => (told.into_iter().map(policy_of).collect(), true),
+        Err(e) => {
+            log::warn!(
+                "YubiKey #{serial}: the PIN and touch policy of its keys are not known yet: {e}"
+            );
+            (vec![policy_of(None); slots.len()], false)
+        }
+    }
+}
+
+/// What the slot says of the PIN and of the touch, out of the numbers the
+/// applet gives. A number this program does not know is as none.
+fn policy_of(told: Option<card::SlotMetadata>) -> (Option<PinPolicy>, TouchPolicy) {
+    let told = told.unwrap_or_default();
+    let pin = told
+        .pin_policy
+        .and_then(|pin| PinPolicy::try_from(pin).ok());
+    let touch = told
+        .touch_policy
+        .and_then(|touch| PivTouchPolicy::try_from(touch).ok());
+    (pin, touch_of(touch))
 }
 
 fn algorithm_of(key: &KeyData) -> Result<AlgorithmId, TokenError> {
+    use AlgorithmId;
     use ssh_key::public::EcdsaPublicKey;
     match key {
         KeyData::Rsa(rsa) => match rsa_modulus_len(rsa)? {
             128 => Ok(AlgorithmId::Rsa1024),
             256 => Ok(AlgorithmId::Rsa2048),
+            384 => Ok(AlgorithmId::Rsa3072),
+            512 => Ok(AlgorithmId::Rsa4096),
             bytes => Err(TokenError::Unsupported(format!(
                 "RSA {} bit keys",
                 bytes * 8
@@ -737,6 +803,7 @@ fn algorithm_of(key: &KeyData) -> Result<AlgorithmId, TokenError> {
         },
         KeyData::Ecdsa(EcdsaPublicKey::NistP256(_)) => Ok(AlgorithmId::EccP256),
         KeyData::Ecdsa(EcdsaPublicKey::NistP384(_)) => Ok(AlgorithmId::EccP384),
+        KeyData::Ed25519(_) => Ok(AlgorithmId::Ed25519),
         other => Err(TokenError::Unsupported(format!(
             "key type {}",
             other.algorithm()
@@ -1010,5 +1077,98 @@ mod tests {
             seen.token.accept_with_pin(&seen.slot_key.key, &pin),
             Err(TokenError::Unsupported(_))
         ));
+    }
+
+    fn rsa_key(modulus_bytes: usize) -> KeyData {
+        use ssh_key::Mpint;
+        use ssh_key::public::RsaPublicKey;
+
+        let mut n = vec![0x80u8];
+        n.resize(modulus_bytes, 0x01);
+        KeyData::Rsa(RsaPublicKey {
+            e: Mpint::from_positive_bytes(&[0x01, 0x00, 0x01]).unwrap(),
+            n: Mpint::from_positive_bytes(&n).unwrap(),
+        })
+    }
+
+    #[test]
+    fn keys_of_firmware_5_7_are_signed_with_under_their_own_numbers() {
+        assert_eq!(algorithm_of(&rsa_key(384)).unwrap(), AlgorithmId::Rsa3072);
+        assert_eq!(algorithm_of(&rsa_key(512)).unwrap(), AlgorithmId::Rsa4096);
+        let ed25519 = KeyData::Ed25519(ssh_key::public::Ed25519PublicKey([7; 32]));
+        assert_eq!(algorithm_of(&ed25519).unwrap(), AlgorithmId::Ed25519);
+        // The older ones as before.
+        assert_eq!(algorithm_of(&rsa_key(128)).unwrap(), AlgorithmId::Rsa1024);
+        assert_eq!(algorithm_of(&rsa_key(256)).unwrap(), AlgorithmId::Rsa2048);
+    }
+
+    #[test]
+    fn rsa_key_of_a_size_no_yubikey_has_is_refused() {
+        for bytes in [192, 383, 385, 1024] {
+            assert!(
+                matches!(
+                    algorithm_of(&rsa_key(bytes)),
+                    Err(TokenError::Unsupported(_))
+                ),
+                "{bytes}"
+            );
+        }
+    }
+
+    fn told(pin: u8, touch: u8) -> Option<card::SlotMetadata> {
+        Some(card::SlotMetadata {
+            pin_policy: Some(pin),
+            touch_policy: Some(touch),
+        })
+    }
+
+    #[test]
+    fn policies_are_read_from_the_numbers_of_the_slot() {
+        assert_eq!(
+            policy_of(told(2, 1)),
+            (Some(PinPolicy::Once), TouchPolicy::Never)
+        );
+        assert_eq!(
+            policy_of(told(3, 2)),
+            (Some(PinPolicy::Always), TouchPolicy::Always)
+        );
+        assert_eq!(
+            policy_of(told(1, 3)),
+            (Some(PinPolicy::Never), TouchPolicy::Cached)
+        );
+    }
+
+    #[test]
+    fn slot_that_does_not_say_is_not_guessed_about() {
+        // Firmware without metadata, and a slot that says nothing of it.
+        assert_eq!(policy_of(None), (None, TouchPolicy::Unknown));
+        assert_eq!(
+            policy_of(Some(card::SlotMetadata::default())),
+            (None, TouchPolicy::Unknown)
+        );
+        // Numbers of a later firmware: PIN by fingerprint (4), touch 9.
+        assert_eq!(policy_of(told(4, 9)), (None, TouchPolicy::Unknown));
+        // One known and one not.
+        assert_eq!(policy_of(told(9, 1)), (None, TouchPolicy::Never));
+        assert_eq!(
+            policy_of(told(1, 9)),
+            (Some(PinPolicy::Never), TouchPolicy::Unknown)
+        );
+    }
+
+    #[test]
+    fn device_that_did_not_tell_its_policies_is_read_again() {
+        let device = |serial| Inventory {
+            serial: Serial(serial),
+            keys: Vec::new(),
+        };
+        let known = [device(1111), device(2222)];
+        // What is known of a device is used as it is.
+        assert_eq!(remembered(&known, &[], Serial(2222)), Some(1));
+        // Not of one that could not be asked about its keys.
+        assert_eq!(remembered(&known, &[Serial(2222)], Serial(2222)), None);
+        assert_eq!(remembered(&known, &[Serial(2222)], Serial(1111)), Some(0));
+        // A device that was not there is read in any case.
+        assert_eq!(remembered(&known, &[], Serial(3333)), None);
     }
 }

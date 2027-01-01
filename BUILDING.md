@@ -85,7 +85,8 @@ machine.
 | `src/consent.rs` | The record of "do not ask me again" for a key that signs without a touch. A software key signs it the way the YubiKey does, and the test checks which records hold: another key, slot, device or end does not. |
 | `src/sshconfig.rs` | Reads `ssh_config` files written for the test. One test asks the real `ssh -G` about the same file and checks that both give a host the same name. |
 | `src/token/watch.rs` | Checks, for a series of looks at the card readers, which of them mean that a card may have left. The PC/SC service itself is not part of the test. |
-| `src/token/card.rs` | Checks the commands sent to the card, byte by byte, against a scripted card. |
+| `src/token/card.rs` | Checks the commands sent to the card, byte by byte, against a scripted card: the signature for each key type, and what a slot says of its PIN and touch policy. |
+| `src/token/encoding.rs` | Signs in software what would go to the card and checks the result as an SSH signature. Ed25519 goes by the test vectors of RFC 8032 and RFC 8410. The RSA 3072 and 4096 keys are made by `ssh-keygen`. |
 | `src/pin.rs` | The PIN cache, and the PIN typed in a terminal: the test opens a terminal of its own and checks that what is typed is read and not shown. |
 
 To look at the dialogs as images:

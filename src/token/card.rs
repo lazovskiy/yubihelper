@@ -5,6 +5,10 @@
 //! command from any program is served, and the touch meant for this agent's
 //! dialog approves it. The transaction keeps other programs out from before
 //! the PIN is sent until the card has forgotten it again.
+//!
+//! What a slot says of its key, its PIN and touch policy, is read here too,
+//! with the command of Yubico for it: the key types of firmware 5.7 are
+//! known to this module by their number, and to no library it could ask.
 
 use std::ffi::CString;
 use std::fmt;
@@ -16,6 +20,7 @@ const INS_SELECT: u8 = 0xa4;
 const INS_VERIFY: u8 = 0x20;
 const INS_GENERAL_AUTHENTICATE: u8 = 0x87;
 const INS_GET_RESPONSE: u8 = 0xc0;
+const INS_YUBIKEY_METADATA: u8 = 0xf7;
 const INS_YUBIKEY_SERIAL: u8 = 0xf8;
 
 const PIV_APPLET: [u8; 5] = [0xa0, 0x00, 0x00, 0x03, 0x08];
@@ -28,10 +33,56 @@ const PIN_LEN: usize = 8;
 /// Data bytes of a short command; longer data is sent as a chain.
 const MAX_COMMAND_DATA: usize = 0xff;
 const CLA_CHAINED: u8 = 0x10;
+/// The applet gathers a chained command in a buffer of this size, as the
+/// library of Yubico has it (`CB_BUF_MAX`).
+const MAX_TEMPLATE: usize = 3072;
+/// The longest input of a signature: what is left of [`MAX_TEMPLATE`] under
+/// the headers of the template, at their longest.
+pub const MAX_SIGN_INPUT: usize = MAX_TEMPLATE - 10;
 
 const SW_OK: u16 = 0x9000;
+/// The instruction is unknown: firmware older than 5.3 has no metadata.
+const SW_NO_SUCH_INSTRUCTION: u16 = 0x6d00;
 const SW_SECURITY_STATUS: u16 = 0x6982;
 const SW_BLOCKED: u16 = 0x6983;
+
+/// The kind of key in a slot, by the number the applet knows it under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlgorithmId {
+    Rsa1024,
+    Rsa2048,
+    /// Firmware 5.7 and later, as the two below.
+    Rsa3072,
+    Rsa4096,
+    EccP256,
+    EccP384,
+    Ed25519,
+}
+
+impl AlgorithmId {
+    /// The number of the key type in a command to the applet.
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Rsa1024 => 0x06,
+            Self::Rsa2048 => 0x07,
+            Self::Rsa3072 => 0x05,
+            Self::Rsa4096 => 0x16,
+            Self::EccP256 => 0x11,
+            Self::EccP384 => 0x14,
+            Self::Ed25519 => 0xe0,
+        }
+    }
+}
+
+/// What a slot says of its key. Each is the number the applet gives, left
+/// for the caller to read: a later firmware may know more of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotMetadata {
+    /// 1: never, 2: once, 3: always. `None`: the slot does not say.
+    pub pin_policy: Option<u8>,
+    /// 1: never, 2: always, 3: for 15 seconds after a touch.
+    pub touch_policy: Option<u8>,
+}
 
 /// Sends one command to the card and returns its answer, status word included.
 pub trait Channel {
@@ -59,6 +110,8 @@ pub enum CardError {
     NotTouched,
     /// The caller withdrew the request before the key was asked to sign.
     Abandoned,
+    /// The input of a signature is longer than the applet takes.
+    TooLong,
     Malformed(&'static str),
 }
 
@@ -72,6 +125,10 @@ impl fmt::Display for CardError {
             Self::PinBlocked => write!(f, "the PIN is blocked"),
             Self::NotTouched => write!(f, "the key was not touched in time"),
             Self::Abandoned => write!(f, "the request was withdrawn"),
+            Self::TooLong => write!(
+                f,
+                "the key signs at most {MAX_SIGN_INPUT} bytes, and this is more"
+            ),
             Self::Malformed(what) => write!(f, "malformed answer: {what}"),
         }
     }
@@ -125,6 +182,11 @@ pub fn sign_two(
     let mut pin_accepted = false;
     let mut also = None;
     let result = (|| {
+        // Before the PIN goes out: nothing is to be spent on a signature
+        // that cannot be made.
+        if request.input.len() > MAX_SIGN_INPUT {
+            return Err(CardError::TooLong);
+        }
         select(card, &PIV_APPLET)?;
         let found = serial(card)?;
         if found != request.serial {
@@ -241,6 +303,12 @@ fn general_authenticate(
     slot: u8,
     input: &[u8],
 ) -> Result<Vec<u8>, CardError> {
+    // An Ed25519 key signs the message itself, which is as long as the
+    // client made it. The applet would refuse what does not fit, after the
+    // PIN; nothing is sent of it instead.
+    if input.len() > MAX_SIGN_INPUT {
+        return Err(CardError::TooLong);
+    }
     // Dynamic authentication template: an empty response asks for the
     // signature, the challenge carries what to sign.
     let mut challenge = vec![0x82, 0x00];
@@ -283,6 +351,76 @@ fn general_authenticate(
 
     let template = untlv(0x7c, &answer)?;
     Ok(untlv(0x82, template)?.to_vec())
+}
+
+/// What the slots say of their keys, one entry for each of `slots` in their
+/// order. `None`: the slot does not say, as on firmware older than 5.3 and
+/// for a slot without a key.
+pub fn metadata(
+    card: &mut impl Channel,
+    serial: u32,
+    slots: &[u8],
+) -> Result<Vec<Option<SlotMetadata>>, CardError> {
+    select(card, &PIV_APPLET)?;
+    let found = self::serial(card)?;
+    if found != serial {
+        return Err(CardError::WrongDevice { found });
+    }
+    let mut known = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        let (mut answer, mut sw) =
+            exchange(card, &command(0x00, INS_YUBIKEY_METADATA, 0x00, slot, &[]))?;
+        // The public key is part of the answer, so that of a long RSA key
+        // comes in pieces.
+        while sw & 0xff00 == 0x6100 {
+            let (data, status) = exchange(card, &command(0x00, INS_GET_RESPONSE, 0x00, 0x00, &[]))?;
+            answer.extend_from_slice(&data);
+            sw = status;
+        }
+        known.push(match sw {
+            SW_OK => Some(parse_metadata(&answer)?),
+            SW_NO_SUCH_INSTRUCTION => {
+                // No slot of this device will say more.
+                known.resize(slots.len(), None);
+                return Ok(known);
+            }
+            sw => {
+                log::debug!("metadata of slot {slot:02x} refused with status {sw:04x}");
+                None
+            }
+        });
+    }
+    Ok(known)
+}
+
+/// Reads the answer to the metadata command: a row of objects, each a tag,
+/// a length and a value. Object 2 is the PIN policy and the touch policy,
+/// a byte each. The others are of no use here.
+fn parse_metadata(mut data: &[u8]) -> Result<SlotMetadata, CardError> {
+    const SHORT: CardError = CardError::Malformed("truncated metadata");
+    let mut metadata = SlotMetadata::default();
+    while let Some((&tag, rest)) = data.split_first() {
+        let (&first, rest) = rest.split_first().ok_or(SHORT)?;
+        let (len, rest) = match first {
+            len @ 0..=0x7f => (len as usize, rest),
+            0x81 => {
+                let (&len, rest) = rest.split_first().ok_or(SHORT)?;
+                (len as usize, rest)
+            }
+            0x82 => {
+                let (len, rest) = rest.split_at_checked(2).ok_or(SHORT)?;
+                (u16::from_be_bytes([len[0], len[1]]) as usize, rest)
+            }
+            _ => return Err(CardError::Malformed("unsupported length in the metadata")),
+        };
+        let (value, rest) = rest.split_at_checked(len).ok_or(SHORT)?;
+        if let (0x02, &[pin, touch]) = (tag, value) {
+            metadata.pin_policy = Some(pin);
+            metadata.touch_policy = Some(touch);
+        }
+        data = rest;
+    }
+    Ok(metadata)
 }
 
 /// Tag, BER length, value.
@@ -340,6 +478,37 @@ impl Channel for Held<'_> {
             .map(<[u8]>::to_vec)
             .map_err(|e| CardError::Transport(format!("PC/SC error: {e}")))
     }
+}
+
+/// Asks the YubiKey `serial` in `reader` what `slots` say of their keys, see
+/// [`metadata`]. No PIN is involved, so the card is left as it was.
+pub fn metadata_on_reader(
+    reader: &str,
+    serial: u32,
+    slots: &[u8],
+) -> Result<Vec<Option<SlotMetadata>>, CardError> {
+    let failed =
+        |what: &str, e: pcsc::Error| CardError::Transport(format!("{what}: PC/SC error: {e}"));
+    let reader = CString::new(reader).map_err(|_| CardError::Malformed("reader name"))?;
+    let context = pcsc::Context::establish(pcsc::Scope::System)
+        .map_err(|e| failed("connecting to the PC/SC service", e))?;
+    let mut card = context
+        .connect(&reader, pcsc::ShareMode::Shared, pcsc::Protocols::T1)
+        .map_err(|e| failed("connecting to the YubiKey", e))?;
+    let known = match card.transaction() {
+        Ok(transaction) => {
+            let known = metadata(&mut Held(&transaction), serial, slots);
+            if let Err((_, e)) = transaction.end(pcsc::Disposition::LeaveCard) {
+                log::debug!("ending the PC/SC transaction: {e}");
+            }
+            known
+        }
+        Err(e) => Err(failed("starting a PC/SC transaction", e)),
+    };
+    if let Err((_, e)) = card.disconnect(pcsc::Disposition::LeaveCard) {
+        log::debug!("disconnecting from the YubiKey: {e}");
+    }
+    known
 }
 
 /// Makes the signature on the YubiKey in `reader`, inside one transaction.
@@ -816,5 +985,277 @@ mod tests {
                 SELECT_MANAGEMENT
             ]
         );
+    }
+
+    #[test]
+    fn key_types_go_by_the_numbers_of_the_applet() {
+        // NIST SP 800-78 and, for the last three, Yubico's extensions.
+        assert_eq!(AlgorithmId::Rsa1024.id(), 0x06);
+        assert_eq!(AlgorithmId::Rsa2048.id(), 0x07);
+        assert_eq!(AlgorithmId::EccP256.id(), 0x11);
+        assert_eq!(AlgorithmId::EccP384.id(), 0x14);
+        assert_eq!(AlgorithmId::Rsa3072.id(), 0x05);
+        assert_eq!(AlgorithmId::Rsa4096.id(), 0x16);
+        assert_eq!(AlgorithmId::Ed25519.id(), 0xe0);
+    }
+
+    #[test]
+    fn ed25519_message_goes_to_the_key_whole_and_64_bytes_come_back() {
+        // Longer than one command takes: 300 bytes.
+        let message: Vec<u8> = (0..300u16).map(|i| (i % 251) as u8).collect();
+        let signature = [0x5a; 64];
+        // 7c 42 | 82 40 | signature
+        let answer = concat(&[&[0x7c, 0x42, 0x82, 0x40], &signature, OK]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, OK, OK, &answer, OK]);
+
+        let outcome = sign(
+            &mut card,
+            &request(Some(b"123456"), AlgorithmId::Ed25519.id(), &message),
+            &mut || true,
+        );
+
+        assert_eq!(outcome.result, Ok(signature.to_vec()));
+        // 7c 82 0132 | 82 00 | 81 82 012c | message: 310 bytes, as 255 + 55.
+        let template = concat(&[
+            &[0x7c, 0x82, 0x01, 0x32, 0x82, 0x00, 0x81, 0x82, 0x01, 0x2c],
+            &message,
+        ]);
+        let head = concat(&[&[0x10, 0x87, 0xe0, 0x9a, 0xff], &template[..255]]);
+        let tail = concat(&[&[0x00, 0x87, 0xe0, 0x9a, 0x37], &template[255..]]);
+        assert_eq!(
+            card.sent,
+            [
+                SELECT_PIV,
+                GET_SERIAL,
+                VERIFY_123456,
+                &head,
+                &tail,
+                SELECT_MANAGEMENT
+            ]
+        );
+    }
+
+    #[test]
+    fn rsa_4096_input_is_chained_and_the_long_answer_collected() {
+        let input: Vec<u8> = (0..512u16).map(|i| (i % 253) as u8).collect();
+        let signature: Vec<u8> = (0..512u16).map(|i| (i % 249) as u8).collect();
+        // 7c 82 0204 | 82 82 0200 | signature: 520 bytes, as 255 + 255 + 10.
+        let whole = concat(&[
+            &[0x7c, 0x82, 0x02, 0x04, 0x82, 0x82, 0x02, 0x00],
+            &signature,
+        ]);
+        let first = concat(&[&whole[..255], &[0x61, 0x00]]);
+        let second = concat(&[&whole[255..510], &[0x61, 0x0a]]);
+        let third = concat(&[&whole[510..], OK]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, OK, OK, OK, &first, &second, &third, OK]);
+
+        let outcome = sign(
+            &mut card,
+            &request(Some(b"123456"), AlgorithmId::Rsa4096.id(), &input),
+            &mut || true,
+        );
+
+        assert_eq!(outcome.result, Ok(signature));
+        // 7c 82 0206 | 82 00 | 81 82 0200 | input: 522 bytes, as 255 + 255 + 12.
+        let template = concat(&[
+            &[0x7c, 0x82, 0x02, 0x06, 0x82, 0x00, 0x81, 0x82, 0x02, 0x00],
+            &input,
+        ]);
+        let one = concat(&[&[0x10, 0x87, 0x16, 0x9a, 0xff], &template[..255]]);
+        let two = concat(&[&[0x10, 0x87, 0x16, 0x9a, 0xff], &template[255..510]]);
+        let three = concat(&[&[0x00, 0x87, 0x16, 0x9a, 0x0c], &template[510..]]);
+        assert_eq!(
+            card.sent,
+            [
+                SELECT_PIV,
+                GET_SERIAL,
+                VERIFY_123456,
+                &one,
+                &two,
+                &three,
+                GET_RESPONSE,
+                GET_RESPONSE,
+                SELECT_MANAGEMENT
+            ]
+        );
+    }
+
+    #[test]
+    fn input_longer_than_the_applet_takes_is_refused_before_the_pin() {
+        // The applet gathers a command in 3072 bytes; the headers around
+        // the input take 10 of them.
+        let input = vec![0x42; 3063];
+        let mut card = Script::new(&[]);
+        let outcome = sign(
+            &mut card,
+            &request(Some(b"123456"), AlgorithmId::Ed25519.id(), &input),
+            &mut || true,
+        );
+        assert_eq!(outcome.result, Err(CardError::TooLong));
+        assert!(!outcome.pin_accepted);
+        assert!(
+            card.sent.is_empty(),
+            "nothing is sent, the PIN least of all"
+        );
+    }
+
+    #[test]
+    fn longest_input_the_applet_takes_is_sent() {
+        let input = vec![0x42; 3062];
+        // 3072 bytes of template: twelve full commands and one of 12 bytes.
+        let mut answers: Vec<&[u8]> = vec![OK, SERIAL_ANSWER];
+        answers.extend(std::iter::repeat_n(OK, 12));
+        let signed = concat(&[&[0x7c, 0x42, 0x82, 0x40], &[0x5a; 64], OK]);
+        answers.push(&signed);
+        let mut card = Script::new(&answers);
+
+        let outcome = sign(
+            &mut card,
+            &request(None, AlgorithmId::Ed25519.id(), &input),
+            &mut || true,
+        );
+
+        assert_eq!(outcome.result, Ok(vec![0x5a; 64]));
+        let sent: usize = card.sent[2..].iter().map(|command| command.len() - 5).sum();
+        assert_eq!(sent, 3072);
+        assert_eq!(card.sent.len(), 2 + 13);
+    }
+
+    /// `GET METADATA` of slot 9a and of slot 9c.
+    const METADATA_9A: &[u8] = &[0x00, 0xf7, 0x00, 0x9a, 0x00];
+    const METADATA_9C: &[u8] = &[0x00, 0xf7, 0x00, 0x9c, 0x00];
+
+    fn policies(pin: u8, touch: u8) -> Option<SlotMetadata> {
+        Some(SlotMetadata {
+            pin_policy: Some(pin),
+            touch_policy: Some(touch),
+        })
+    }
+
+    #[test]
+    fn slots_are_asked_for_their_policies_one_by_one() {
+        // The examples of Yubico's description of the command: algorithm,
+        // policy, origin, public key. Slot 9a: an ECC key, PIN once, touch
+        // never. Slot 9c here: an Ed25519 key, PIN always, touch always.
+        let point = [0x04; 65];
+        let first = concat(&[
+            &[0x01, 0x01, 0x11, 0x02, 0x02, 0x02, 0x01, 0x03, 0x01, 0x01],
+            &[0x04, 0x43, 0x86, 0x41],
+            &point,
+            OK,
+        ]);
+        let second = concat(&[
+            &[0x01, 0x01, 0xe0, 0x02, 0x02, 0x03, 0x02, 0x03, 0x01, 0x01],
+            &[0x04, 0x22, 0x86, 0x20],
+            &[0x19; 32],
+            OK,
+        ]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &first, &second]);
+
+        let known = metadata(&mut card, SERIAL, &[0x9a, 0x9c]).unwrap();
+
+        assert_eq!(known, [policies(2, 1), policies(3, 2)]);
+        // No PIN is sent and the applet stays selected.
+        assert_eq!(
+            card.sent,
+            [SELECT_PIV, GET_SERIAL, METADATA_9A, METADATA_9C]
+        );
+    }
+
+    #[test]
+    fn metadata_with_a_long_public_key_comes_in_pieces() {
+        // An RSA 4096 key: the public key alone is longer than one answer.
+        // The policy is put after it here, to see that it is found there.
+        let public = vec![0xab; 521];
+        let whole = concat(&[
+            &[0x01, 0x01, 0x16],
+            &[0x04, 0x82, 0x02, 0x09],
+            &public,
+            &[0x02, 0x02, 0x01, 0x03, 0x03, 0x01, 0x02],
+        ]);
+        let one = concat(&[&whole[..255], &[0x61, 0x00]]);
+        let two = concat(&[&whole[255..510], &[0x61, 0x19]]);
+        let three = concat(&[&whole[510..], OK]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &one, &two, &three]);
+
+        let known = metadata(&mut card, SERIAL, &[0x9a]).unwrap();
+
+        // PIN never, and the touch is remembered for a while.
+        assert_eq!(known, [policies(1, 3)]);
+        assert_eq!(
+            card.sent,
+            [
+                SELECT_PIV,
+                GET_SERIAL,
+                METADATA_9A,
+                GET_RESPONSE,
+                GET_RESPONSE
+            ]
+        );
+    }
+
+    #[test]
+    fn firmware_without_metadata_is_asked_once() {
+        // "Instruction not supported": firmware older than 5.3.
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &[0x6d, 0x00]]);
+        let known = metadata(&mut card, SERIAL, &[0x9a, 0x9c]).unwrap();
+        assert_eq!(known, [None, None]);
+        assert_eq!(card.sent, [SELECT_PIV, GET_SERIAL, METADATA_9A]);
+    }
+
+    #[test]
+    fn slot_that_does_not_answer_leaves_the_others_their_say() {
+        // "Reference data not found": a certificate with no key under it.
+        let told = concat(&[&[0x01, 0x01, 0x14, 0x02, 0x02, 0x02, 0x02], OK]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &[0x6a, 0x88], &told]);
+        let known = metadata(&mut card, SERIAL, &[0x9a, 0x9c]).unwrap();
+        assert_eq!(known, [None, policies(2, 2)]);
+    }
+
+    #[test]
+    fn slot_of_no_policy_says_none() {
+        // The answer of a slot that holds a PIN: no object 2 in it.
+        let told = concat(&[
+            &[0x01, 0x01, 0xff, 0x05, 0x01, 0x01, 0x06, 0x02, 0x03, 0x03],
+            OK,
+        ]);
+        let mut card = Script::new(&[OK, SERIAL_ANSWER, &told]);
+        assert_eq!(
+            metadata(&mut card, SERIAL, &[0x9a]).unwrap(),
+            [Some(SlotMetadata::default())]
+        );
+    }
+
+    #[test]
+    fn metadata_is_not_asked_of_another_device() {
+        let other: &[u8] = &[0x00, 0x00, 0x30, 0x39, 0x90, 0x00];
+        let mut card = Script::new(&[OK, other]);
+        assert_eq!(
+            metadata(&mut card, SERIAL, &[0x9a]),
+            Err(CardError::WrongDevice { found: 12345 })
+        );
+        assert_eq!(card.sent, [SELECT_PIV, GET_SERIAL]);
+    }
+
+    #[test]
+    fn metadata_cut_short_is_an_error_and_no_guess() {
+        for cut in [
+            // A tag and nothing after it, a length longer than what follows,
+            // a length in a form this applet never uses.
+            &[0x02][..],
+            &[0x02, 0x02, 0x03],
+            &[0x04, 0x82, 0x02],
+            &[0x04, 0x83, 0x00, 0x00, 0x01, 0x00],
+        ] {
+            let told = concat(&[cut, OK]);
+            let mut card = Script::new(&[OK, SERIAL_ANSWER, &told]);
+            assert!(
+                matches!(
+                    metadata(&mut card, SERIAL, &[0x9a]),
+                    Err(CardError::Malformed(_))
+                ),
+                "{cut:x?}"
+            );
+        }
     }
 }

@@ -312,4 +312,26 @@ mod tests {
         assert_eq!(until(NOW, 0), NOW + DAY);
         assert_eq!(until(u64::MAX - 5, 90), u64::MAX);
     }
+
+    #[test]
+    fn record_signed_by_an_ed25519_key_holds() {
+        use signature::Signer as _;
+
+        let private =
+            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+                .unwrap();
+        let public = private.public_key().key_data().clone();
+        let end = until(NOW, 90);
+        // Such a key signs the words themselves, and answers with 64 bytes.
+        let words = message(SERIAL, "9a", &public, end);
+        let input = sign_input(&public, &words, FLAGS).unwrap();
+        assert_eq!(input, words);
+        let answer: Signature = private.try_sign(&input).unwrap();
+        let signed = ssh_signature(&public, FLAGS, answer.as_bytes()).unwrap();
+        let given = record(end, &signed).unwrap();
+
+        assert!(holds(&given, SERIAL, "9a", &public, NOW));
+        assert!(!holds(&given, SERIAL, "9c", &public, NOW));
+        assert!(!holds(&given, SERIAL, "9a", &public, end));
+    }
 }
